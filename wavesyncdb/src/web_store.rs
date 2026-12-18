@@ -15,8 +15,9 @@
 //!   that should have lost would re-apply on top of newer local data.
 //! - **`peer_versions`** — per-peer `last_db_version` (u64), keyed by
 //!   peer-id string. Read on every (re)connect to seed the version-vector
-//!   catch-up cursor; written on every successful incoming Push so the
-//!   cursor advances as new changes arrive.
+//!   catch-up cursor; written by every committed catch-up response, and by
+//!   an incoming Push only when the push directly follows the cursor
+//!   (`web_sync_core::push_advances_cursor`, #122).
 //! - **`peer_addrs`** — per-(peer_id, multiaddr) cache of working
 //!   addresses with last-success / last-try timestamps and a fail count.
 //!   Mirrors the native `_wavesync_peer_addrs` table (see

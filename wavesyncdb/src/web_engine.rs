@@ -3648,7 +3648,28 @@ async fn handle_snapshot_event(
                     // sender sees an outbound failure, keeps the push in its
                     // redelivery set and resends it — an ack here would make
                     // it forget a push that never landed.
-                    if apply_remote_changeset(group, &peer, &changeset).await {
+                    // The push moves the sender's persisted catch-up cursor
+                    // only when it directly follows it (see
+                    // `push_advances_cursor`); otherwise the data is applied
+                    // and the cursor is left for the next catch-up to move.
+                    let peer_key = peer.to_string();
+                    let cursor_key = match &group.store {
+                        Some(store) => match store.get_peer_version(&peer_key).await {
+                            Ok(cursor) => crate::web_sync_core::push_advances_cursor(
+                                cursor,
+                                changeset.db_version,
+                            )
+                            .then_some(peer_key.as_str()),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "WebSyncClient: peer_version read for {peer_key} failed: {e}"
+                                );
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    if apply_remote_changeset_inner(group, cursor_key, &changeset).await {
                         let _ = swarm
                             .behaviour_mut()
                             .snapshot

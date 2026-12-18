@@ -1147,3 +1147,22 @@ async fn gc_keeps_unstamped_tombstones() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+// ── #122 follow-up: a push moves the catch-up cursor only when contiguous ──
+
+#[test]
+fn push_advances_cursor_only_when_directly_following() {
+    use wavesyncdb::web_sync_core::push_advances_cursor;
+    // The push carries the very next version: safe to advance.
+    assert!(push_advances_cursor(40, 41));
+    // A gap: the sender's versions 41..=49 may hold changes it never pushes
+    // (e.g. changes it applied from a third peer) — jumping would hide them
+    // from the next version-vector catch-up forever.
+    assert!(!push_advances_cursor(40, 50));
+    // Stale / duplicate pushes never move the cursor (no regression).
+    assert!(!push_advances_cursor(40, 40));
+    assert!(!push_advances_cursor(40, 12));
+    // No cursor yet (0 = "give me everything" onboarding): stays absent.
+    assert!(!push_advances_cursor(0, 1));
+    assert!(!push_advances_cursor(u64::MAX, 0));
+}

@@ -4,6 +4,15 @@
 
 ### Fixed
 
+- **A push no longer moves the browser engine's catch-up cursor past
+  changes it hasn't seen (#122).** Every incoming push set the sender's
+  catch-up cursor to the push's version. The sender's earlier versions can
+  hold changes it never pushes (for example, writes it received from a third
+  peer), so the next catch-up skipped them, and the browser engine never runs
+  the reconcile pass that could repair that. A push now advances the cursor
+  only when it directly follows it, as on native; otherwise the next
+  catch-up moves the cursor.
+
 - **The browser engine acks a push only after it commits (#122).** Like the
   native engine before #122, the web client sent `PushAck` even when applying
   the push failed (nothing persisted). The sender then dropped the push from

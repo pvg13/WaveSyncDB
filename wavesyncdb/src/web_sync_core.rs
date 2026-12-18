@@ -326,6 +326,20 @@ impl ShadowStore for EphemeralStore {
     }
 }
 
+/// Whether an inbound real-time push at `push_db_version` may advance the
+/// sender's persisted catch-up cursor, currently `cursor` (#122).
+///
+/// Only when it directly follows the cursor. A push carries one version, and
+/// the sender's earlier versions may hold changes it never pushes (writes it
+/// applied from a third peer, versions skipped by a Lamport jump): advancing
+/// past them would make the next version-vector catch-up skip them for good,
+/// and the browser engine never runs reconcile to repair that. A cursor of 0
+/// ("no cursor yet") stays 0 so the onboarding full sync still happens.
+/// Mirrors the native push path.
+pub fn push_advances_cursor(cursor: u64, push_db_version: u64) -> bool {
+    cursor != 0 && cursor.checked_add(1) == Some(push_db_version)
+}
+
 /// Apply an incoming changeset with native-parity conflict resolution.
 ///
 /// `next_db_version` is the already-incremented local Lamport value; the
