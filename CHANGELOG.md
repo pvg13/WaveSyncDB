@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- **A failed clock read no longer lets stale remote data overwrite newer
+  local data (#129).** When reading a row's local clock failed during a
+  remote apply (I/O error, corruption), the native engine treated it as "no
+  local state": a stale delete removed a newer row, and a stale cell
+  overwrote a newer value, and the apply committed. The error now rolls the
+  apply back; the sender gets no ack and no cursor moves, so the changes are
+  re-delivered.
+
 - **HMAC verification can no longer fail open (#129).** The native engine
   verified a message's tag only if re-serializing it succeeded; on a
   serialization error it skipped the check and applied the message. Every

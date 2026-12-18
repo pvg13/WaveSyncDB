@@ -1968,9 +1968,10 @@ async fn apply_remote_delete(
         return Ok(false);
     }
 
-    let local_entries = shadow::get_clock_entries_for_row(db, table, pk)
-        .await
-        .unwrap_or_default();
+    // Fail closed (#129): a read error is NOT "no local state". Treating it
+    // as max_cv = 0 let any stale delete win over newer local edits and
+    // commit; propagating rolls the chunk back for re-delivery instead.
+    let local_entries = shadow::get_clock_entries_for_row(db, table, pk).await?;
     let local_max_cv = local_entries
         .iter()
         .map(|e| e.col_version)
@@ -2126,10 +2127,11 @@ async fn apply_remote_column_changes(
             continue;
         }
 
+        // Fail closed (#129): a read error must not masquerade as "no local
+        // clock" (local_cv = 0), which made every remote cell win and commit
+        // over newer local data. A missing entry is still Ok((0, _)).
         let (local_cv, local_site) =
-            shadow::get_col_version_with_site(db, table, pk, &change.cid.0)
-                .await
-                .unwrap_or((0, NodeId([0u8; 16])));
+            shadow::get_col_version_with_site(db, table, pk, &change.cid.0).await?;
 
         let remote_val_bytes = conflict::value_tiebreak_bytes(change.val.as_ref());
         let remote_site = change.site_id;
@@ -2546,6 +2548,106 @@ mod tests {
                 .as_ref()
                 .is_some_and(|cv| cv.iter().any(|(c, v)| c.0 == "title" && v == "renewed"))
         );
+    }
+
+    // ── #129: a clock-read error during apply must fail closed ──
+
+    /// Seed `pk` with cells at col_version 5, then make its `title` clock
+    /// entry undecodable (a TEXT col_version) so every clock read of the row
+    /// errors while writes to the clock table still work.
+    async fn seed_task_with_corrupt_clock(
+        db: &sea_orm::DatabaseConnection,
+        registry: &TableRegistry,
+        pk: &str,
+    ) {
+        apply_collect(
+            db,
+            registry,
+            &[
+                task_change(pk, "title", Some(serde_json::json!("local")), 5),
+                task_change(pk, "done", Some(serde_json::json!(0)), 5),
+            ],
+        )
+        .await;
+        db.execute_unprepared(&format!(
+            "UPDATE \"_wavesync_tasks_clock\" SET col_version = 'corrupt' \
+             WHERE pk = '{pk}' AND cid = 'title'"
+        ))
+        .await
+        .unwrap();
+        assert!(
+            crate::shadow::get_clock_entries_for_row(db, "tasks", pk)
+                .await
+                .is_err(),
+            "precondition: the corrupted clock entry must fail to decode"
+        );
+    }
+
+    async fn apply_once(
+        db: &sea_orm::DatabaseConnection,
+        registry: &TableRegistry,
+        changes: &[ColumnChange],
+    ) -> bool {
+        let (tx, _rx) = broadcast::channel::<ChangeNotification>(16);
+        apply_remote_changeset(
+            db,
+            &tx,
+            registry,
+            changes,
+            None,
+            crate::messages::ChangeSource::Remote {
+                peer_site: NodeId([3u8; 16]),
+            },
+            None,
+        )
+        .await
+    }
+
+    /// A stale remote delete (cl 2 < local cv 5) must not win just because
+    /// the local clock couldn't be read — the apply rolls back instead.
+    #[tokio::test]
+    async fn clock_read_error_rolls_back_remote_delete_129() {
+        let (db, registry) = setup_engine_test_db().await;
+        seed_task_with_corrupt_clock(&db, &registry, "c1").await;
+        let before = crate::shadow::get_db_version(&db).await.unwrap();
+
+        let committed =
+            apply_once(&db, &registry, &[task_change("c1", "__deleted", None, 2)]).await;
+
+        assert!(!committed, "a clock-read error must roll the apply back");
+        assert_eq!(task_title(&db, "c1").await.as_deref(), Some("local"));
+        assert_eq!(
+            crate::shadow::get_tombstone_cl(&db, "tasks", "c1")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(crate::shadow::get_db_version(&db).await.unwrap(), before);
+    }
+
+    /// A stale remote cell (cv 2 < local cv 5) must not overwrite the local
+    /// value just because the local clock couldn't be read.
+    #[tokio::test]
+    async fn clock_read_error_rolls_back_remote_cell_129() {
+        let (db, registry) = setup_engine_test_db().await;
+        seed_task_with_corrupt_clock(&db, &registry, "c2").await;
+        let before = crate::shadow::get_db_version(&db).await.unwrap();
+
+        let committed = apply_once(
+            &db,
+            &registry,
+            &[task_change(
+                "c2",
+                "title",
+                Some(serde_json::json!("remote")),
+                2,
+            )],
+        )
+        .await;
+
+        assert!(!committed, "a clock-read error must roll the apply back");
+        assert_eq!(task_title(&db, "c2").await.as_deref(), Some("local"));
+        assert_eq!(crate::shadow::get_db_version(&db).await.unwrap(), before);
     }
 
     /// The same shape for a row this replica never held is an Insert.
