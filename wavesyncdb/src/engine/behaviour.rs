@@ -13,31 +13,42 @@ use super::mailbox_protocol::{MAILBOX_PROTOCOL, MailboxCodec};
 use super::push_protocol::{PUSH_PROTOCOL, PushCodec};
 use super::snapshot_protocol::{SNAPSHOT_PROTOCOLS, SnapshotCodec};
 
-#[derive(NetworkBehaviour)]
-pub struct WaveSyncBehaviour {
-    pub connection_limits: connection_limits::Behaviour,
-    pub ping: ping::Behaviour,
-    pub identify: identify::Behaviour,
-    pub mdns: Toggle<mdns::tokio::Behaviour>,
-    pub snapshot: request_response::Behaviour<SnapshotCodec>,
-    pub push: request_response::Behaviour<PushCodec>,
-    /// Relay-mailbox protocol (durable encrypted store-and-forward). Spoken
-    /// only with the relay; a relay without the protocol fails the request
-    /// with `UnsupportedProtocols`, handled gracefully.
-    pub mailbox: request_response::Behaviour<MailboxCodec>,
-    pub relay_client: relay::client::Behaviour,
-    pub dcutr: dcutr::Behaviour,
-    pub autonat: autonat::v2::client::Behaviour,
-    pub rendezvous: rendezvous::client::Behaviour,
-    pub auth: request_response::Behaviour<AuthChallengeCodec>,
-    pub auth_result: request_response::Behaviour<AuthResultCodec>,
-    /// UPnP / NAT-PMP port mapping. Asks the local gateway to forward
-    /// our QUIC port so other peers can dial us directly without
-    /// hole-punching. Free win on residential routers; silently no-ops
-    /// on networks without UPnP/PCP support (CGNAT, enterprise, etc.).
-    /// Disabled in tests via `Toggle::from(None)`.
-    pub upnp: Toggle<upnp::tokio::Behaviour>,
+// The derive matches on every field's ToSwarm event. `connection_limits`
+// emits `Infallible`, so newer compilers (seen on 1.100) flag that generated
+// arm as unreachable, and CI's `-D warnings` turns that into an error. An
+// `allow` on the struct does not reach the generated impl, so the struct
+// lives alone in this module and the allow covers exactly the derive output.
+#[allow(unreachable_code)]
+mod derived {
+    use super::*;
+
+    #[derive(NetworkBehaviour)]
+    pub struct WaveSyncBehaviour {
+        pub connection_limits: connection_limits::Behaviour,
+        pub ping: ping::Behaviour,
+        pub identify: identify::Behaviour,
+        pub mdns: Toggle<mdns::tokio::Behaviour>,
+        pub snapshot: request_response::Behaviour<SnapshotCodec>,
+        pub push: request_response::Behaviour<PushCodec>,
+        /// Relay-mailbox protocol (durable encrypted store-and-forward). Spoken
+        /// only with the relay; a relay without the protocol fails the request
+        /// with `UnsupportedProtocols`, handled gracefully.
+        pub mailbox: request_response::Behaviour<MailboxCodec>,
+        pub relay_client: relay::client::Behaviour,
+        pub dcutr: dcutr::Behaviour,
+        pub autonat: autonat::v2::client::Behaviour,
+        pub rendezvous: rendezvous::client::Behaviour,
+        pub auth: request_response::Behaviour<AuthChallengeCodec>,
+        pub auth_result: request_response::Behaviour<AuthResultCodec>,
+        /// UPnP / NAT-PMP port mapping. Asks the local gateway to forward
+        /// our QUIC port so other peers can dial us directly without
+        /// hole-punching. Free win on residential routers; silently no-ops
+        /// on networks without UPnP/PCP support (CGNAT, enterprise, etc.).
+        /// Disabled in tests via `Toggle::from(None)`.
+        pub upnp: Toggle<upnp::tokio::Behaviour>,
+    }
 }
+pub use derived::{WaveSyncBehaviour, WaveSyncBehaviourEvent};
 
 impl WaveSyncBehaviour {
     pub fn new(

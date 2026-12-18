@@ -297,20 +297,31 @@ struct Cli {
     idle_connection_timeout: u64,
 }
 
-#[derive(NetworkBehaviour)]
-struct RelayServerBehaviour {
-    connection_limits: connection_limits::Behaviour,
-    relay: relay::Behaviour,
-    // The relay's own rendezvous server (not libp2p's stock one): refuses
-    // namespace-less Discover, which would enumerate every group's topic
-    // (issue #124). Wire-compatible with the stock client.
-    rendezvous: rendezvous_server::Behaviour,
-    identify: identify::Behaviour,
-    ping: ping::Behaviour,
-    autonat: libp2p::autonat::v2::server::Behaviour,
-    push: request_response::Behaviour<PushCodec>,
-    mailbox: request_response::Behaviour<MailboxCodec>,
+// The derive matches on every field's ToSwarm event. `connection_limits`
+// emits `Infallible`, so newer compilers (seen on 1.100) flag that generated
+// arm as unreachable, and CI's `-D warnings` turns that into an error. An
+// `allow` on the struct does not reach the generated impl, so the struct
+// lives alone in this module and the allow covers exactly the derive output.
+#[allow(unreachable_code)]
+mod server_behaviour {
+    use super::*;
+
+    #[derive(NetworkBehaviour)]
+    pub(crate) struct RelayServerBehaviour {
+        pub(crate) connection_limits: connection_limits::Behaviour,
+        pub(crate) relay: relay::Behaviour,
+        // The relay's own rendezvous server (not libp2p's stock one): refuses
+        // namespace-less Discover, which would enumerate every group's topic
+        // (issue #124). Wire-compatible with the stock client.
+        pub(crate) rendezvous: rendezvous_server::Behaviour,
+        pub(crate) identify: identify::Behaviour,
+        pub(crate) ping: ping::Behaviour,
+        pub(crate) autonat: libp2p::autonat::v2::server::Behaviour,
+        pub(crate) push: request_response::Behaviour<PushCodec>,
+        pub(crate) mailbox: request_response::Behaviour<MailboxCodec>,
+    }
 }
+use server_behaviour::{RelayServerBehaviour, RelayServerBehaviourEvent};
 
 /// Read a secret file and return its trimmed contents, or log a warning and
 /// return `None` if the path is missing / is a directory / is empty. Docker
