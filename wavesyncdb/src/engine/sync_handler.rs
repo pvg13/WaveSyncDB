@@ -2055,7 +2055,7 @@ async fn apply_remote_column_changes(
                 .await
                 .unwrap_or((0, NodeId([0u8; 16])));
 
-        let remote_val_bytes = serde_json::to_vec(&change.val).unwrap_or_default();
+        let remote_val_bytes = conflict::value_tiebreak_bytes(change.val.as_ref());
         let remote_site = change.site_id;
 
         let should_apply = if local_cv == 0 {
@@ -2268,9 +2268,9 @@ pub(super) async fn get_local_value_bytes(
                 let obj: serde_json::Value = serde_json::from_str(&s).ok()?;
                 Some(obj.get("v")?.clone())
             });
-            serde_json::to_vec(&val).unwrap_or_default()
+            conflict::value_tiebreak_bytes(val.as_ref())
         }
-        None => serde_json::to_vec(&Option::<serde_json::Value>::None).unwrap_or_default(),
+        None => conflict::value_tiebreak_bytes(None),
     }
 }
 

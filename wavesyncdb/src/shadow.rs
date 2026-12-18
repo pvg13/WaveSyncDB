@@ -623,9 +623,13 @@ pub async fn get_changes_since(
         // Aged tombstones never travel: excluded here, they vanish from
         // catch-up responses, reconcile digests, and RBSR enumeration all
         // at once (every one of those surfaces reads through this query).
+        // `row_present` tells "the row is gone" (the LEFT JOIN found
+        // nothing — a deleted row's stale clock cells) apart from "the cell
+        // is NULL": json_object() spells both as a JSON null.
         let sql = format!(
             "SELECT s.pk, s.cid, s.col_version, s.db_version, s.seq, s.site_id, s.deleted_ts, \
-             json_object({json_cols}) as row_json \
+             json_object({json_cols}) as row_json, \
+             (t.\"{pk_col}\" IS NOT NULL) as row_present \
              FROM \"{shadow_name}\" s \
              LEFT JOIN \"{table}\" t ON t.\"{pk_col}\" = s.pk \
              WHERE s.db_version > $1{aged} \
@@ -653,17 +657,28 @@ pub async fn get_changes_since(
             let val = if cid == "__deleted" {
                 None
             } else {
+                // Skip a cell only when there is genuinely no value to send:
+                // the row is absent (stale clock cells of a deleted row), or
+                // the column is not part of the registered schema. A cell
+                // whose value IS NULL is a real state and must travel —
+                // dropping it meant a field cleared to NULL never reached a
+                // peer through catch-up, digest or RBSR (#119). It is emitted
+                // as `Some(Value::Null)`; on the wire that is the same JSON
+                // `null` as `None`, and every apply path writes it as NULL.
+                let row_present: bool = row.try_get("", "row_present").unwrap_or(false);
+                if !row_present {
+                    continue;
+                }
                 let raw: Option<String> = row.try_get("", "row_json").ok();
-                raw.and_then(|s| {
+                let cell = raw.and_then(|s| {
                     let obj: serde_json::Value = serde_json::from_str(&s).ok()?;
-                    let v = obj.get(&cid)?.clone();
-                    if v.is_null() { None } else { Some(v) }
-                })
+                    obj.get(&cid).cloned()
+                });
+                match cell {
+                    Some(v) => Some(v),
+                    None => continue,
+                }
             };
-
-            if val.is_none() && cid != "__deleted" {
-                continue;
-            }
 
             let mut id = [0u8; 16];
             let len = site_id_bytes.len().min(16);
@@ -1590,6 +1605,62 @@ mod tests {
         // Get all changes (since 0)
         let all_changes = get_changes_since(&db, &registry, 0).await.unwrap();
         assert_eq!(all_changes.len(), 3);
+    }
+
+    /// #119: a cell whose value really IS NULL must travel (as a JSON null),
+    /// while a clock entry whose ROW is gone (stale cells of a deleted row)
+    /// must still be skipped. Before the fix both looked like "no value" and
+    /// the NULL cell was silently dropped from catch-up, digest and RBSR.
+    #[tokio::test]
+    async fn test_get_changes_since_includes_null_cells() {
+        let db = setup_db().await;
+        db.execute_unprepared("CREATE TABLE notes (id TEXT PRIMARY KEY, memo TEXT)")
+            .await
+            .unwrap();
+        create_shadow_table(&db, "notes").await.unwrap();
+        db.execute_unprepared("INSERT INTO notes (id, memo) VALUES ('n1', NULL)")
+            .await
+            .unwrap();
+        db.execute_unprepared("INSERT INTO notes (id, memo) VALUES ('n2', 'x')")
+            .await
+            .unwrap();
+        let site_id = NodeId([3u8; 16]);
+        upsert_clock_entry(&db, "notes", "n1", "memo", 2, 1, &site_id, 0)
+            .await
+            .unwrap();
+        upsert_clock_entry(&db, "notes", "n2", "memo", 1, 2, &site_id, 0)
+            .await
+            .unwrap();
+        // Stale clock entry for a row that no longer exists.
+        upsert_clock_entry(&db, "notes", "gone", "memo", 1, 3, &site_id, 0)
+            .await
+            .unwrap();
+
+        let registry = TableRegistry::new();
+        registry.register(crate::registry::TableMeta {
+            table_name: "notes".to_string(),
+            primary_key_column: "id".to_string(),
+            columns: vec!["id".to_string(), "memo".to_string()],
+            delete_policy: crate::messages::DeletePolicy::default(),
+        });
+
+        let changes = get_changes_since(&db, &registry, 0).await.unwrap();
+        let null_cell = changes
+            .iter()
+            .find(|c| c.pk == "n1" && c.cid == "memo")
+            .expect("a cell cleared to NULL must be included");
+        assert_eq!(null_cell.col_version, 2);
+        assert!(
+            null_cell.val.as_ref().is_none_or(|v| v.is_null()),
+            "NULL cell must carry a null value, got {:?}",
+            null_cell.val
+        );
+        assert!(changes.iter().any(|c| c.pk == "n2" && c.cid == "memo"));
+        assert!(
+            !changes.iter().any(|c| c.pk == "gone"),
+            "clock entries of an absent row must still be skipped"
+        );
+        assert_eq!(changes.len(), 2);
     }
 
     #[tokio::test]

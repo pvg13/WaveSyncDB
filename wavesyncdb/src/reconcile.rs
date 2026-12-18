@@ -66,7 +66,9 @@ pub fn cell_fp(c: &ColumnChange) -> [u8; 32] {
     h.update(&[0]);
     h.update(&c.col_version.to_le_bytes());
     h.update(&c.site_id.0);
-    h.update(&serde_json::to_vec(&c.val).unwrap_or_default());
+    // Canonical value bytes: a NULL fingerprints the same whether it is held
+    // as `None` (received over the wire) or `Some(Null)` (written locally).
+    h.update(&crate::conflict::value_tiebreak_bytes(c.val.as_ref()));
     *h.finalize().as_bytes()
 }
 

@@ -2776,3 +2776,173 @@ async fn test_117_replay_does_not_resurrect_a_deleted_row() {
         "an adjudicated replay must be consumed even when nothing applied"
     );
 }
+
+// ===========================================================================
+// #119: a cell cleared to NULL must travel through the catch-up paths, not
+// only through the live fan-out push. `get_changes_since` used to treat a
+// real NULL like "no value from the LEFT JOIN" and drop the cell, so a peer
+// that missed the push kept the old value forever (and RBSR looped on it).
+//
+// The NULL write is made out of band — a throwaway handle on A's database
+// file under an unrelated topic — so A's engine never fan-out pushes it and
+// never puts it in its pending-push retry set. Only a catch-up path can then
+// carry it to B.
+//
+// Seeds 156–158 (VV variant) and 182–184 (RBSR variant). See CLAUDE.md §6.
+// ===========================================================================
+
+async fn make_typed_peer_interval(
+    db_url: &str,
+    topic: &str,
+    seed: u8,
+    sync_interval: Duration,
+) -> wavesyncdb::WaveSyncDb {
+    let peer = WaveSyncDbBuilder::new(db_url, topic)
+        .with_node_id(common::make_node_id(seed))
+        .with_mdns_query_interval(Duration::from_millis(100))
+        .with_mdns_ttl(Duration::from_secs(5))
+        .with_sync_interval(sync_interval)
+        .build()
+        .await
+        .expect("Failed to create peer");
+    peer.schema()
+        .register(typed_row::Entity)
+        .register(blob_row::Entity)
+        .sync()
+        .await
+        .expect("Failed to sync schema");
+    peer
+}
+
+/// Clear `memo` on row `id` through a short-lived handle on `db_url` that is
+/// isolated from the test group, so the write reaches the file's shadow
+/// tables without any engine of the group pushing it.
+async fn clear_memo_out_of_band(db_url: &str, id: &str, seed: u8) {
+    let writer = make_typed_peer_interval(
+        db_url,
+        &format!("isolated-{}", Uuid::new_v4()),
+        seed,
+        Duration::from_secs(600),
+    )
+    .await;
+    let mut row: typed_row::ActiveModel = typed_row::Entity::find_by_id(id.to_string())
+        .one(&writer)
+        .await
+        .unwrap()
+        .expect("row to clear must exist")
+        .into();
+    row.memo = Set(None);
+    row.update(&writer).await.expect("out-of-band NULL update");
+    writer.shutdown().await;
+}
+
+fn memo_row(id: &str) -> typed_row::ActiveModel {
+    typed_row::ActiveModel {
+        id: Set(id.into()),
+        name: Set("n".into()),
+        count: Set(1),
+        ratio: Set(1.5),
+        flag: Set(false),
+        memo: Set(Some("x".into())),
+    }
+}
+
+async fn memo_of(peer: &wavesyncdb::WaveSyncDb, id: &str) -> Option<Option<String>> {
+    typed_row::Entity::find_by_id(id.to_string())
+        .one(peer)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.memo)
+}
+
+#[tokio::test]
+async fn test_119_null_clear_syncs_via_version_vector_catchup() {
+    common::init_test_tracing();
+    let topic = format!("test-119-vv-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(30);
+    // Far longer than the test: no periodic digest/RBSR round can run, so the
+    // only catch-up B gets on reconnect is the on-discovery version vector.
+    let slow = Duration::from_secs(600);
+
+    let url_a = mem_db("n119_vv_a");
+    let url_b = mem_db("n119_vv_b");
+    let a = make_typed_peer_interval(&url_a, &topic, 156, slow).await;
+    let b = make_typed_peer_interval(&url_b, &topic, 157, slow).await;
+
+    memo_row("r1").insert(&a).await.unwrap();
+    assert_eventually("B receives memo = \"x\"", timeout, || async {
+        memo_of(&b, "r1").await == Some(Some("x".into()))
+    })
+    .await;
+
+    // B goes offline; A's file gets memo cleared to NULL meanwhile.
+    b.shutdown().await;
+    drop(b);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    clear_memo_out_of_band(&url_a, "r1", 158).await;
+    assert_eq!(
+        memo_of(&a, "r1").await,
+        Some(None),
+        "precondition: A holds the cleared memo"
+    );
+
+    // B comes back and catches up via the version vector.
+    let b = make_typed_peer_interval(&url_b, &topic, 157, slow).await;
+    assert_eventually(
+        "B catches up the NULL via the version vector",
+        timeout,
+        || async { memo_of(&b, "r1").await == Some(None) },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_119_null_clear_repaired_by_rbsr() {
+    common::init_test_tracing();
+    let topic = format!("test-119-rbsr-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(30);
+    let fast = Duration::from_secs(2);
+
+    let url_a = mem_db("n119_rbsr_a");
+    let a = make_typed_peer_interval(&url_a, &topic, 182, fast).await;
+    let b = make_typed_peer_interval(&mem_db("n119_rbsr_b"), &topic, 183, fast).await;
+
+    memo_row("r1").insert(&a).await.unwrap();
+    assert_eventually("B receives memo = \"x\"", timeout, || async {
+        memo_of(&b, "r1").await == Some(Some("x".into()))
+    })
+    .await;
+
+    // Prove convergence AFTER the write so both sides are reconcile-capable
+    // and the periodic version vector is gated off between them.
+    let (ca, cb) = (
+        a.diagnostics().reconcile_converged,
+        b.diagnostics().reconcile_converged,
+    );
+    assert_eventually("A proves convergence with B", timeout, || async {
+        a.diagnostics().reconcile_converged > ca
+    })
+    .await;
+    assert_eventually("B proves convergence with A", timeout, || async {
+        b.diagnostics().reconcile_converged > cb
+    })
+    .await;
+    let diverged_before = a.diagnostics().reconcile_diverged + b.diagnostics().reconcile_diverged;
+
+    clear_memo_out_of_band(&url_a, "r1", 184).await;
+
+    assert_eventually("digest detects the NULL divergence", timeout, || async {
+        a.diagnostics().reconcile_diverged + b.diagnostics().reconcile_diverged > diverged_before
+    })
+    .await;
+    assert_eventually("RBSR carries the NULL to B", timeout, || async {
+        memo_of(&b, "r1").await == Some(None)
+    })
+    .await;
+    assert_eventually("digests match after the repair", timeout, || async {
+        compute_group_digest(a.inner(), a.registry()).await
+            == compute_group_digest(b.inner(), b.registry()).await
+    })
+    .await;
+}

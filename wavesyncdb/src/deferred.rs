@@ -106,11 +106,10 @@ struct CountRow {
 
 /// Serialized value bytes for the conflict comparator.
 ///
-/// Matches `apply_remote_column_changes`' `serde_json::to_vec(&change.val)` —
-/// the comparator's tiebreak is byte-order sensitive, so the two sites must
-/// serialize the same thing (the `Option`, not its contents).
+/// The comparator's tiebreak is byte-order sensitive, so this goes through
+/// the same canonical encoding as every other conflict site.
 fn val_bytes(change: &ColumnChange) -> Vec<u8> {
-    serde_json::to_vec(&change.val).unwrap_or_default()
+    crate::conflict::value_tiebreak_bytes(change.val.as_ref())
 }
 
 /// Store a change whose column isn't registered yet, to be replayed once it is.

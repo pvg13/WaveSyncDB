@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A field cleared to NULL now syncs through catch-up and reconcile (#119).**
+  `get_changes_since` dropped every cell whose value was NULL, not only the
+  cells of rows that no longer exist. A peer that missed the live push kept
+  the old value forever, and RBSR re-sent the stale cell on every tick. The
+  query now tells an absent row apart from a NULL cell, so NULL cells reach
+  the version-vector catch-up, the convergence digest and RBSR — matching
+  the browser engine, which already included them.
+- **Web and native now break NULL-vs-value ties the same way (#126).** The
+  browser engine encoded a received NULL as empty bytes in the conflict
+  tiebreak, while native (and the browser's own local NULLs) used `null`.
+  At equal `col_version` the two targets picked different winners and never
+  converged. Every tiebreak and fingerprint site now goes through one
+  canonical encoding (`conflict::value_tiebreak_bytes`), byte-identical to
+  what native already used, so existing native ordering is unchanged.
+
+No wire-protocol or on-disk-format change.
+
 ## v0.10.0 — 18/12/2026
 
 Crate versions: `wavesyncdb` 0.10.0, `wavesyncdb_derive` 0.3.1 (unchanged),

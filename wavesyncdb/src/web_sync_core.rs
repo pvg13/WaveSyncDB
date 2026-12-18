@@ -28,7 +28,9 @@
 //!
 //! ## Value-byte parity caveat
 //!
-//! Reconciliation fingerprints feed `serde_json::to_vec(&val)`. Native
+//! Reconciliation fingerprints and the conflict tiebreak both feed
+//! [`conflict::value_tiebreak_bytes`], which spells a NULL as `null`
+//! whether it is held as `None` or `Some(Value::Null)` (#126). Native
 //! values are `json_object()`-spelled on EVERY path — the capture triggers,
 //! the catch-up JOIN, and the tiebreak read all share one blob-safe
 //! expression — so a native boolean fingerprints as `0`/`1` and a REAL
@@ -37,7 +39,9 @@
 //! the same logical value (`json!(true)` instead of `json!(1)`, `json!(1)`
 //! for a REAL `1.0`). That shows up as a (self-repairing) digest mismatch.
 //! Match SQLite's spelling on the browser side: booleans as `0`/`1`
-//! numbers, no JSON nulls for absent values, and keep REAL columns REAL.
+//! numbers, and keep REAL columns REAL. A JSON null is a real NULL cell and
+//! fingerprints identically to a native NULL (native emits NULL cells too,
+//! #119).
 
 use std::collections::HashMap;
 
@@ -440,21 +444,18 @@ pub async fn apply_remote_changeset_core<S: ShadowStore>(
         }
 
         for change in row_changes {
-            let remote_val = match &change.val {
-                Some(v) => serde_json::to_vec(v).unwrap_or_default(),
-                None => Vec::new(),
-            };
+            // Canonical tiebreak bytes on BOTH sides (#126): a NULL compares
+            // as `null` whether it arrived as `None` over the wire or is held
+            // locally as `Some(Null)` — the same bytes native compares.
+            let remote_val = conflict::value_tiebreak_bytes(change.val.as_ref());
             let local = local_entries.get(&change.cid.0);
             let (local_cv, local_val_bytes, local_site) = match local {
-                Some(r) => {
-                    let bytes = r
-                        .val
-                        .as_ref()
-                        .map(|v| serde_json::to_vec(v).unwrap_or_default())
-                        .unwrap_or_default();
-                    (r.col_version, bytes, NodeId(r.site_id))
-                }
-                None => (0, Vec::new(), NodeId([0u8; 16])),
+                Some(r) => (
+                    r.col_version,
+                    conflict::value_tiebreak_bytes(r.val.as_ref()),
+                    NodeId(r.site_id),
+                ),
+                None => (0, conflict::value_tiebreak_bytes(None), NodeId([0u8; 16])),
             };
 
             if !conflict::should_apply_column(

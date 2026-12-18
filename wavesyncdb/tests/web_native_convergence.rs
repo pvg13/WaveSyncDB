@@ -891,3 +891,206 @@ async fn two_groups_same_table_stay_isolated() {
         "group B's native DB must never see group A's row"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #119 / #126: NULL cells. A cell holding SQL NULL must (a) be part of both
+// targets' sync-visible cell set, so the digests agree, and (b) order the
+// same way in the conflict tiebreak on both targets, so a NULL-vs-value tie
+// at equal col_version picks the same winner everywhere.
+//
+// Changes cross between the two peers through a JSON round trip — exactly
+// the wire shape — because a `Some(Value::Null)` value deserializes as
+// `None` on the receiving side, and the tiebreak must not care.
+//
+// Seeds 185–188 (registered in the project's seed registry).
+// ---------------------------------------------------------------------------
+
+mod memo_row {
+    use sea_orm::entity::prelude::*;
+    use wavesyncdb_derive::SyncEntity;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, SyncEntity)]
+    #[sea_orm(table_name = "memos")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        pub title: String,
+        pub memo: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+async fn make_memo_native(name: &str, seed: u8) -> WaveSyncDb {
+    let peer = WaveSyncDbBuilder::new(&mem_db(name), &unique_topic(name))
+        .with_node_id(make_node_id(seed))
+        .with_mdns_query_interval(std::time::Duration::from_millis(100))
+        .with_mdns_ttl(std::time::Duration::from_secs(5))
+        .with_sync_interval(std::time::Duration::from_secs(2))
+        .build()
+        .await
+        .expect("build native memo peer");
+    peer.schema()
+        .register(memo_row::Entity)
+        .sync()
+        .await
+        .expect("sync memo schema");
+    peer
+}
+
+fn memo_web_peer(seed: u8) -> WebPeer {
+    WebPeer {
+        store: MemoryStore::new(),
+        cfg: WebSyncConfig::default().with_table(
+            "memos",
+            WebTableConfig {
+                delete_policy: DeletePolicy::DeleteWins,
+                primary_key_column: Some("id".into()),
+            },
+        ),
+        site: make_node_id(seed),
+        dv: 0,
+    }
+}
+
+async fn web_write_memo(web: &mut WebPeer, pk: &str, title: &str, memo: serde_json::Value) {
+    web.dv += 1;
+    submit_local_write_core(
+        &web.store,
+        &web.cfg,
+        &web.site,
+        "memos",
+        pk,
+        vec![
+            ("id".into(), serde_json::json!(pk)),
+            ("title".into(), serde_json::json!(title)),
+            ("memo".into(), memo),
+        ],
+        web.dv,
+        web_common::test_now(),
+    )
+    .await
+    .unwrap();
+}
+
+/// Serialize + deserialize, as every change does on its way between peers.
+fn over_the_wire(changes: Vec<ColumnChange>) -> Vec<ColumnChange> {
+    let bytes = serde_json::to_vec(&changes).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Full-state exchange in both directions through the wire shape, then
+/// assert the digests match.
+async fn exchange_over_wire_and_prove(native: &WaveSyncDb, web: &mut WebPeer, scenario: &str) {
+    let native_site = NodeId([0u8; 16]);
+    apply_to_native(native, over_the_wire(web.state().await), web.site).await;
+    web.apply(over_the_wire(native_state(native).await), native_site)
+        .await;
+    apply_to_native(native, over_the_wire(web.state().await), web.site).await;
+    assert_eq!(
+        native_digest(native).await,
+        web.digest().await,
+        "{scenario}: native and web digests must be identical — convergence proof failed"
+    );
+}
+
+fn memo_cell<'a>(state: &'a [ColumnChange], pk: &str) -> Option<&'a ColumnChange> {
+    state.iter().find(|c| c.pk.0 == pk && c.cid.0 == "memo")
+}
+
+async fn native_memo(native: &WaveSyncDb, pk: &str) -> Option<String> {
+    memo_row::Entity::find_by_id(pk.to_string())
+        .one(native)
+        .await
+        .unwrap()
+        .expect("row exists on native")
+        .memo
+}
+
+#[tokio::test]
+async fn null_cells_are_part_of_both_cell_sets() {
+    common::init_test_tracing();
+    let native = make_memo_native("conv_null_n", 185).await;
+    let mut web = memo_web_peer(186);
+
+    // Native: memo "x" (cv1), then cleared to NULL (cv2).
+    memo_row::ActiveModel {
+        id: Set("m1".into()),
+        title: Set("native".into()),
+        memo: Set(Some("x".into())),
+    }
+    .insert(&native)
+    .await
+    .unwrap();
+    let mut m1: memo_row::ActiveModel = memo_row::Entity::find_by_id("m1")
+        .one(&native)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    m1.memo = Set(None);
+    m1.update(&native).await.unwrap();
+
+    // Web: a row written with an explicit NULL memo.
+    web_write_memo(&mut web, "m2", "web", serde_json::Value::Null).await;
+
+    let ns = native_state(&native).await;
+    let cell = memo_cell(&ns, "m1").expect("native must expose the cleared-to-NULL cell");
+    assert_eq!(cell.col_version, 2);
+
+    exchange_over_wire_and_prove(&native, &mut web, "NULL cells on both sides").await;
+
+    let ws = web.state().await;
+    let w1 = memo_cell(&ws, "m1").expect("web received the NULL cell");
+    assert_eq!(w1.col_version, 2);
+    assert!(w1.val.as_ref().is_none_or(|v| v.is_null()));
+    assert_eq!(native_memo(&native, "m2").await, None);
+}
+
+#[tokio::test]
+async fn null_vs_value_tie_picks_the_same_winner_on_both_targets() {
+    common::init_test_tracing();
+    let native = make_memo_native("conv_nulltie_n", 187).await;
+    let mut web = memo_web_peer(188);
+
+    // m1: native holds NULL @cv1, web holds "x" @cv1.
+    memo_row::ActiveModel {
+        id: Set("m1".into()),
+        title: Set("t".into()),
+        memo: Set(None),
+    }
+    .insert(&native)
+    .await
+    .unwrap();
+    web_write_memo(&mut web, "m1", "t", serde_json::json!("x")).await;
+
+    // m2: the mirror image — native holds "x" @cv1, web holds NULL @cv1.
+    memo_row::ActiveModel {
+        id: Set("m2".into()),
+        title: Set("t".into()),
+        memo: Set(Some("x".into())),
+    }
+    .insert(&native)
+    .await
+    .unwrap();
+    web_write_memo(&mut web, "m2", "t", serde_json::Value::Null).await;
+
+    exchange_over_wire_and_prove(&native, &mut web, "NULL-vs-value tie").await;
+
+    // Canonical tiebreak bytes: `null` (0x6e…) sorts above `"x"` (0x22…),
+    // so NULL wins both ties — on both targets.
+    let ws = web.state().await;
+    for pk in ["m1", "m2"] {
+        assert_eq!(native_memo(&native, pk).await, None, "native {pk}");
+        let c = memo_cell(&ws, pk).expect("web holds the memo cell");
+        assert_eq!(c.col_version, 1);
+        assert!(
+            c.val.as_ref().is_none_or(|v| v.is_null()),
+            "web {pk}: NULL must win the tie, got {:?}",
+            c.val
+        );
+    }
+}

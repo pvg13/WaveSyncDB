@@ -139,7 +139,10 @@ pub struct ColumnChange {
     pub pk: PrimaryKey,
     /// Column name, or `"__deleted"` for tombstones.
     pub cid: ColumnName,
-    /// New value for the column. `None` for deletes.
+    /// New value for the column. `None` for deletes. A SQL NULL cell travels
+    /// as a JSON `null`, which deserializes as `None` here too — the apply
+    /// paths write it as NULL, and the conflict tiebreak canonicalizes both
+    /// spellings (`conflict::value_tiebreak_bytes`).
     pub val: Option<serde_json::Value>,
     /// Originating node's site_id for conflict resolution tiebreaking.
     pub site_id: NodeId,

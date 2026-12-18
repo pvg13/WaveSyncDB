@@ -10,6 +10,27 @@
 
 use crate::messages::{DeletePolicy, NodeId};
 
+/// The canonical tiebreak bytes of a cell value — the ONE encoding every
+/// conflict comparison and every reconciliation fingerprint must use, on
+/// both the native and the browser engine.
+///
+/// A SQL NULL can reach this function as `None` (a NULL that crossed the
+/// wire: serde reads a JSON `null` into `Option::None`) or as
+/// `Some(Value::Null)` (a locally-held NULL). Both canonicalize to the JSON
+/// text `null`, so the comparison never depends on which path a NULL took.
+/// Encoding NULL as empty bytes on one target and `null` on the other made a
+/// NULL-vs-value tie at equal `col_version` resolve to different winners on
+/// web and native peers, which then never converged (#126).
+///
+/// Must stay byte-identical to `serde_json::to_vec(&Option<Value>)`, which
+/// is what native has always used: changing it would re-order existing ties.
+pub fn value_tiebreak_bytes(val: Option<&serde_json::Value>) -> Vec<u8> {
+    match val {
+        Some(v) => serde_json::to_vec(v).unwrap_or_default(),
+        None => b"null".to_vec(),
+    }
+}
+
 /// Determine whether a remote column change should be applied over local state.
 ///
 /// Returns `true` if:
@@ -119,6 +140,33 @@ mod tests {
     fn test_empty_values_tiebreak_to_site_id() {
         assert!(should_apply_column(1, b"", &SITE_B, 1, b"", &SITE_A));
         assert!(!should_apply_column(1, b"", &SITE_A, 1, b"", &SITE_B));
+    }
+
+    // ── value_tiebreak_bytes ──
+
+    #[test]
+    fn test_null_and_missing_value_share_one_encoding() {
+        let null = serde_json::Value::Null;
+        assert_eq!(value_tiebreak_bytes(None), b"null");
+        assert_eq!(value_tiebreak_bytes(Some(&null)), b"null");
+        // Byte-identical to the historical native encoding of Option<Value>.
+        for v in [None, Some(null.clone()), Some(serde_json::json!("x"))] {
+            assert_eq!(
+                value_tiebreak_bytes(v.as_ref()),
+                serde_json::to_vec(&v).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_null_beats_string_at_equal_version() {
+        // `null` (0x6e) sorts above `"x"` (0x22): NULL wins the value tiebreak
+        // whichever side holds it, so both replicas pick the same winner.
+        let x = serde_json::json!("x");
+        let null = value_tiebreak_bytes(None);
+        let xs = value_tiebreak_bytes(Some(&x));
+        assert!(should_apply_column(1, &null, &SITE_A, 1, &xs, &SITE_B));
+        assert!(!should_apply_column(1, &xs, &SITE_B, 1, &null, &SITE_A));
     }
 
     // ── should_apply_delete ──
