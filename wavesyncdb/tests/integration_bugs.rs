@@ -2817,14 +2817,34 @@ async fn make_typed_peer_interval(
 /// Clear `memo` on row `id` through a short-lived handle on `db_url` that is
 /// isolated from the test group, so the write reaches the file's shadow
 /// tables without any engine of the group pushing it.
+///
+/// The handle must also stay off the network. It loads the libp2p identity
+/// persisted in `db_url`, so to the group it IS that file's peer: if it
+/// connected anywhere, the other peer would see a fresh `ConnectionEstablished`
+/// from it and run the on-connect version-vector catch-up — a legitimate path
+/// that carries the NULL by itself and would bypass whatever catch-up path a
+/// test means to exercise. So: no mDNS, and the file's cached peer addresses
+/// are cleared first so the cold-start pre-dial has nothing to dial.
 async fn clear_memo_out_of_band(db_url: &str, id: &str, seed: u8) {
-    let writer = make_typed_peer_interval(
-        db_url,
-        &format!("isolated-{}", Uuid::new_v4()),
-        seed,
-        Duration::from_secs(600),
-    )
-    .await;
+    let raw = sea_orm::Database::connect(db_url).await.unwrap();
+    raw.execute_unprepared("DELETE FROM _wavesync_peer_addrs")
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+    let writer = WaveSyncDbBuilder::new(db_url, &format!("isolated-{}", Uuid::new_v4()))
+        .with_node_id(common::make_node_id(seed))
+        .with_mdns_enabled(false)
+        .with_sync_interval(Duration::from_secs(600))
+        .build()
+        .await
+        .expect("Failed to create out-of-band writer");
+    writer
+        .schema()
+        .register(typed_row::Entity)
+        .register(blob_row::Entity)
+        .sync()
+        .await
+        .expect("Failed to sync schema");
     let mut row: typed_row::ActiveModel = typed_row::Entity::find_by_id(id.to_string())
         .one(&writer)
         .await
@@ -2930,6 +2950,10 @@ async fn test_119_null_clear_repaired_by_rbsr() {
     .await;
     let diverged_before = a.diagnostics().reconcile_diverged + b.diagnostics().reconcile_diverged;
 
+    // From here on only the digest + RBSR exchange runs between A and B: the
+    // periodic version vector is gated off, and the out-of-band writer stays
+    // off the network so no reconnect kicks the on-connect version vector
+    // (which would carry the NULL before any digest could diverge).
     clear_memo_out_of_band(&url_a, "r1", 184).await;
 
     assert_eventually("digest detects the NULL divergence", timeout, || async {
