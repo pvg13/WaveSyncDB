@@ -12,7 +12,14 @@ impl EngineRunner {
                 request_response::Message::Request {
                     request, channel, ..
                 } => {
-                    tracing::info!("Received sync request from peer {peer}: {request:?}");
+                    // Variant + sizes only: the Debug form carries every row
+                    // value of a Push, which must not reach logcat / os_log at
+                    // info (#129). Full payload at trace for debugging.
+                    tracing::info!(
+                        "Received sync request from peer {peer}: {}",
+                        request.log_summary()
+                    );
+                    tracing::trace!("Sync request payload from peer {peer}: {request:?}");
 
                     match request {
                         SyncRequest::VersionVector {

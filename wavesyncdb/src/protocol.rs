@@ -190,10 +190,133 @@ pub enum SyncResponse {
     },
 }
 
+/// A topic shortened for log lines: at most 20 characters, cut on a char
+/// boundary (topics arrive unauthenticated, so they may be any UTF-8).
+fn log_topic(topic: &str) -> String {
+    let mut chars = topic.chars();
+    let short: String = chars.by_ref().take(20).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+impl SyncRequest {
+    /// Payload-free description for logs: variant name plus sizes. Row values
+    /// never appear here (#129) — use the `Debug` form, at trace level only,
+    /// when the full payload is needed.
+    pub fn log_summary(&self) -> String {
+        match self {
+            SyncRequest::VersionVector {
+                my_db_version,
+                your_last_db_version,
+                topic,
+                ..
+            } => format!(
+                "VersionVector(topic={}, my_db_version={my_db_version}, your_last_db_version={your_last_db_version})",
+                log_topic(topic)
+            ),
+            SyncRequest::Push {
+                changeset, topic, ..
+            } => format!(
+                "Push(topic={}, db_version={}, changes={})",
+                log_topic(topic),
+                changeset.db_version,
+                changeset.changes.len()
+            ),
+            SyncRequest::IdentityAnnounce { .. } => "IdentityAnnounce".to_string(),
+            SyncRequest::ReconcileDigest { topic, .. } => {
+                format!("ReconcileDigest(topic={})", log_topic(topic))
+            }
+            SyncRequest::ReconcileRange { entries, topic, .. } => format!(
+                "ReconcileRange(topic={}, entries={})",
+                log_topic(topic),
+                entries.len()
+            ),
+        }
+    }
+}
+
+impl SyncResponse {
+    /// Payload-free description for logs; see [`SyncRequest::log_summary`].
+    pub fn log_summary(&self) -> String {
+        match self {
+            SyncResponse::ChangesetResponse {
+                changes,
+                my_db_version,
+                your_last_db_version,
+                topic,
+                ..
+            } => format!(
+                "ChangesetResponse(topic={}, changes={}, my_db_version={my_db_version}, your_last_db_version={your_last_db_version})",
+                log_topic(topic),
+                changes.len()
+            ),
+            SyncResponse::PushAck => "PushAck".to_string(),
+            SyncResponse::IdentityAck => "IdentityAck".to_string(),
+            SyncResponse::ReconcileResult {
+                converged, topic, ..
+            } => format!(
+                "ReconcileResult(topic={}, converged={converged})",
+                log_topic(topic)
+            ),
+            SyncResponse::ReconcileRangeResult { entries, topic, .. } => format!(
+                "ReconcileRangeResult(topic={}, entries={})",
+                log_topic(topic),
+                entries.len()
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::messages::NodeId;
+
+    /// Log summaries carry the variant and sizes only — never row values.
+    #[test]
+    fn log_summaries_never_include_row_values() {
+        let change = ColumnChange {
+            table: crate::messages::TableName("tasks".into()),
+            pk: crate::messages::PrimaryKey("secret-pk".into()),
+            cid: crate::messages::ColumnName("title".into()),
+            val: Some(serde_json::json!("secret-value")),
+            site_id: NodeId([1u8; 16]),
+            col_version: 1,
+            cl: 1,
+            seq: 0,
+            db_version: 1,
+            deleted_ts: None,
+        };
+        let req = SyncRequest::Push {
+            changeset: SyncChangeset {
+                site_id: NodeId([1u8; 16]),
+                db_version: 7,
+                changes: vec![change.clone(), change.clone()],
+            },
+            topic: format!("wavesync2-{}", "ab".repeat(32)),
+            hmac: Some([0u8; 32]),
+        };
+        let s = req.log_summary();
+        assert!(s.starts_with("Push"), "{s}");
+        assert!(s.contains("changes=2"), "{s}");
+        assert!(!s.contains("secret"), "{s}");
+
+        let resp = SyncResponse::ChangesetResponse {
+            changes: vec![change],
+            my_db_version: 9,
+            your_last_db_version: 3,
+            site_id: NodeId([1u8; 16]),
+            topic: "t".into(),
+            hmac: None,
+        };
+        let s = resp.log_summary();
+        assert!(s.starts_with("ChangesetResponse"), "{s}");
+        assert!(s.contains("changes=1"), "{s}");
+        assert!(!s.contains("secret"), "{s}");
+    }
 
     #[test]
     fn test_sync_request_version_vector_roundtrip() {

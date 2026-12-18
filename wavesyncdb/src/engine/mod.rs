@@ -1150,14 +1150,21 @@ pub(crate) const MAX_PENDING_PUSHES: usize = 256;
 /// distinguishing groups. The pre-cutover `wavesync-<64 hex>` form is tried
 /// as a fallback (a stale peer or replayed log line might still carry it);
 /// anything else passes through unchanged.
+///
+/// The input can be a peer-supplied topic that hasn't been authenticated yet,
+/// so the cut uses `str::get` (char-boundary checked) rather than a raw byte
+/// slice, which would panic inside a multi-byte character.
 pub(crate) fn short_topic(s: &str) -> String {
     if let Some(hex) = s.strip_prefix("wavesync2-")
+        && let Some(head) = hex.get(..10)
         && hex.len() > 10
     {
-        return format!("wavesync2-{}…", &hex[..10]);
+        return format!("wavesync2-{head}…");
     }
     match s.strip_prefix("wavesync-") {
-        Some(hex) if hex.len() > 10 => format!("wavesync-{}…", &hex[..10]),
+        Some(hex) if hex.len() > 10 && hex.is_char_boundary(10) => {
+            format!("wavesync-{}…", &hex[..10])
+        }
         _ => s.to_string(),
     }
 }
@@ -2591,7 +2598,8 @@ impl EngineRunner {
                 },
                 Some((channel, response)) = self.snapshot_resp_rx.recv() => {
                     if let Err(resp) = self.swarm.behaviour_mut().snapshot.send_response(channel, response) {
-                        tracing::error!("Failed to send sync response: {:?}", resp);
+                        // Summary only — the response may carry row values (#129).
+                        tracing::error!("Failed to send sync response: {}", resp.log_summary());
                     }
                 },
                 Some((peer, req)) = self.reconcile_req_rx.recv() => {
@@ -3966,6 +3974,25 @@ mod auth_guard_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The topic reaches `short_topic` straight off the wire (e.g. the
+    /// version-vector span fields) before any HMAC check, so a non-ASCII
+    /// topic must not make the byte slice land inside a UTF-8 character.
+    #[test]
+    fn short_topic_is_safe_on_non_ascii_peer_topics() {
+        let hex = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            short_topic(&format!("wavesync2-{hex}")),
+            "wavesync2-0123456789…"
+        );
+        // Byte 10 falls inside the 2-byte 'é'.
+        let hostile = format!("wavesync2-012345678é{hex}");
+        let short = short_topic(&hostile);
+        assert!(short.starts_with("wavesync2-012345678"));
+        let hostile_old = format!("wavesync-012345678é{hex}");
+        let short = short_topic(&hostile_old);
+        assert!(short.starts_with("wavesync-012345678"));
+    }
 
     /// #51-found REGRESSION — an INBOUND circuit connection carries the
     /// circuit only in `local_addr` (the circuit listen address); its

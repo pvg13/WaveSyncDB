@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- **Synced row values are no longer written to the log at INFO (#129).**
+  Every inbound sync request was logged with its full contents, so pushed
+  changesets (row values included) landed in logcat / os_log. The INFO line
+  now carries only the message kind and sizes; the full payload is logged at
+  TRACE. A non-ASCII topic from a peer could also panic the native engine's
+  topic shortener used in log fields; it now cuts on a character boundary.
+
 - **A failed clock read no longer lets stale remote data overwrite newer
   local data (#129).** When reading a row's local clock failed during a
   remote apply (I/O error, corruption), the native engine treated it as "no
