@@ -77,17 +77,33 @@ use crate::shadow;
 /// applied (e.g. a mid-transaction DB error, or the process torn down between
 /// queueing and applying). On the next launch — or the next catch-up — that
 /// peer would be told to send only changes *above* the claimed version,
-/// silently skipping the dropped range forever.
+/// silently skipping the dropped range forever. The same rule covers the
+/// real-time push's `PushAck` (#122): it is sent only after the commit, so a
+/// sender never drops from its redelivery set a push that didn't land.
 pub(crate) struct RemoteChangeset {
     pub peer: libp2p::PeerId,
     pub peer_site: NodeId,
     /// `Some(version)` for version-vector responses: record this once the
-    /// changes are applied. `None` for real-time `Push` frames, whose version
-    /// is only tracked in-memory via `max()` and is not persisted from here.
+    /// changes are applied. `None` for real-time `Push` frames (see `push`)
+    /// and reconcile repairs.
     pub peer_db_version: Option<u64>,
+    /// `Some` for an inbound real-time `Push`: the request's response channel
+    /// and the sender's `db_version` for this changeset. The consumer answers
+    /// `PushAck` only after the apply commits; on a rollback (or if the
+    /// changeset never reaches the consumer) the channel is dropped unanswered,
+    /// the sender's request fails, and the push stays in its redelivery set.
+    pub push: Option<PushReceipt>,
     /// Effective (PSK-derived) topic identifying which group's DB to apply to.
     pub effective_topic: String,
     pub changes: Vec<ColumnChange>,
+}
+
+/// Deferred acknowledgement of an inbound real-time push (#122). See
+/// [`RemoteChangeset::push`].
+pub(crate) struct PushReceipt {
+    pub channel: request_response::ResponseChannel<crate::protocol::SyncResponse>,
+    /// The sender's `db_version` for this one changeset.
+    pub db_version: u64,
 }
 
 /// A local write tagged with the group it originated from.
@@ -276,7 +292,17 @@ pub struct EngineConfig {
     /// appends immediately. `None` (default) keeps the always-append
     /// behavior. Configure via `WaveSyncDbBuilder::with_mailbox_append_after`.
     pub mailbox_append_after: Option<Duration>,
+    /// Capacity of the queue that serializes remote changesets (pushes,
+    /// catch-up responses, reconcile repairs) into the apply loop. A push
+    /// that finds it full is left un-acked so the sender redelivers it.
+    /// Test support: shrink it to exercise that overflow path
+    /// deterministically. Not a tuning knob.
+    #[doc(hidden)]
+    pub remote_apply_queue_capacity: usize,
 }
+
+/// Default for [`EngineConfig::remote_apply_queue_capacity`].
+pub(crate) const REMOTE_APPLY_QUEUE_CAPACITY: usize = 32;
 
 impl Default for EngineConfig {
     fn default() -> Self {
@@ -301,6 +327,7 @@ impl Default for EngineConfig {
             ios_unspecified_quic_bind: false,
             mailbox_enabled: true,
             mailbox_append_after: None,
+            remote_apply_queue_capacity: REMOTE_APPLY_QUEUE_CAPACITY,
         }
     }
 }
@@ -824,7 +851,8 @@ async fn run_engine(
         crate::protocol::SyncResponse,
     )>(8);
 
-    let (remote_changeset_tx, remote_changeset_rx) = mpsc::channel::<RemoteChangeset>(32);
+    let (remote_changeset_tx, remote_changeset_rx) =
+        mpsc::channel::<RemoteChangeset>(config.remote_apply_queue_capacity.max(1));
 
     // Reconcile-digest requests are built by a spawned task (the digest is an
     // async DB scan) and handed back here so the event loop — the only owner of
@@ -2619,6 +2647,11 @@ impl EngineRunner {
                         }
                         self.update_network_status();
                     }
+                    // Real-time push: ack (and maybe advance the cursor) only
+                    // on commit; otherwise leave it un-acked (#122).
+                    if let Some(receipt) = rc.push {
+                        self.finish_push_apply(&rc.effective_topic, rc.peer, receipt, committed);
+                    }
                     // Record our knowledge of the sender's db_version only now,
                     // after the changes are durably committed — never at receive
                     // time, and never at all if the apply rolled back. Gating on
@@ -2940,6 +2973,66 @@ impl EngineRunner {
             .collect()
     }
 
+    /// Answer an inbound push once its apply has finished (#122).
+    ///
+    /// Committed: send the `PushAck`, and advance the in-memory catch-up
+    /// cursor for the sender only when this push's version directly follows
+    /// it. A push carries one changeset — the sender's changes stamped with
+    /// exactly `db_version` — not everything up to it. The sender's earlier
+    /// versions may include changes it never pushes (its own remote applies
+    /// are stamped locally but not fanned out) or pushes still queued or lost.
+    /// Raising the cursor past such a gap would make the next version-vector
+    /// round skip it (`your_last_db_version` asks only for changes above the
+    /// cursor). With the contiguity check, the cursor still covers only
+    /// versions we hold. An absent cursor stays absent: that is the "give me
+    /// everything" onboarding signal. A push that doesn't extend the cursor
+    /// just leaves the next catch-up to re-send what we already have, which
+    /// is idempotent. The push path never persists the cursor.
+    ///
+    /// Not committed: send nothing. Dropping the channel fails the sender's
+    /// request, so the push stays in its pending set and is redelivered.
+    ///
+    /// The sender's request timeout keeps running while the apply is queued.
+    /// If the apply outlasts it, the sender records a timeout, which it also
+    /// treats as un-acked and redelivers.
+    fn finish_push_apply(
+        &mut self,
+        effective_topic: &str,
+        peer: libp2p::PeerId,
+        receipt: PushReceipt,
+        committed: bool,
+    ) {
+        if !committed {
+            tracing::warn!(
+                peer = %peer,
+                db_version = receipt.db_version,
+                "push apply did not commit; leaving it un-acked so the sender redelivers it"
+            );
+            return;
+        }
+        if let Some(g) = self.groups.get_mut(effective_topic) {
+            let reported = g.peer_reported_versions.entry(peer).or_insert(0);
+            *reported = (*reported).max(receipt.db_version);
+            if let Some(cursor) = g.peer_db_versions.get_mut(&peer)
+                && receipt.db_version == cursor.saturating_add(1)
+            {
+                *cursor = receipt.db_version;
+            }
+        }
+        if self
+            .swarm
+            .behaviour_mut()
+            .snapshot
+            .send_response(receipt.channel, crate::protocol::SyncResponse::PushAck)
+            .is_err()
+        {
+            // The sender stopped waiting (timeout / connection closed). It
+            // counts the push as un-acked and redelivers; re-applying is
+            // idempotent.
+            tracing::debug!(peer = %peer, "PushAck after commit not delivered; sender will redeliver");
+        }
+    }
+
     /// Record a `PushAck`: resolve the request id to its group + changeset and
     /// mark `peer` as having received it. Once every currently-connected
     /// eligible peer has acked a changeset it is dropped from `pending_pushes`
@@ -2952,8 +3045,8 @@ impl EngineRunner {
         // The ack was received either way, even if we no longer track this
         // request (e.g. a redelivery raced the original and both got acked).
         self.peer_health.stamp_synced(&peer);
-        self.update_network_status();
         let Some((effective_topic, db_version)) = self.pending_push_reqs.remove(&request_id) else {
+            self.update_network_status();
             return;
         };
         let eligible = self.eligible_push_peers(&effective_topic);
@@ -2970,6 +3063,9 @@ impl EngineRunner {
         if fully_acked {
             self.note_mailbox_covered_by_acks(&effective_topic, db_version);
         }
+        // Publish after the pending set changed, so `PeerInfo::unacked_pushes`
+        // reflects this ack instead of the state just before it.
+        self.update_network_status();
     }
 
     /// A reconcile digest proved `peer` holds all of `effective_topic`'s data

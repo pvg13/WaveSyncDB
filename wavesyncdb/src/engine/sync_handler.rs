@@ -289,6 +289,7 @@ impl EngineRunner {
                                     peer,
                                     peer_site: peer_site_id,
                                     peer_db_version: Some(my_db_version),
+                                    push: None,
                                     effective_topic: effective.clone(),
                                     changes,
                                 }) {
@@ -664,7 +665,8 @@ impl EngineRunner {
         });
     }
 
-    /// Verify HMAC + topic, queue changeset for sequential application, send PushAck.
+    /// Verify HMAC + topic and queue the changeset for sequential application.
+    /// The `PushAck` is sent by the apply consumer once the changeset commits.
     #[tracing::instrument(
         level = "debug",
         skip_all,
@@ -772,14 +774,6 @@ impl EngineRunner {
             }
         }
 
-        // Track peer's db_version in the group (max to avoid stale overwrite).
-        if let Some(g) = self.groups.get_mut(&effective) {
-            let entry = g.peer_db_versions.entry(peer).or_insert(0);
-            *entry = (*entry).max(changeset.db_version);
-            let reported = g.peer_reported_versions.entry(peer).or_insert(0);
-            *reported = (*reported).max(changeset.db_version);
-        }
-
         tracing::info!(
             n_changes = changeset.changes.len(),
             db_version = changeset.db_version,
@@ -788,28 +782,33 @@ impl EngineRunner {
             "received push from peer"
         );
 
-        // Send PushAck immediately via response channel
-        let resp_tx = self.snapshot_resp_tx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = resp_tx
-                .send((channel, crate::protocol::SyncResponse::PushAck))
-                .await
-            {
-                tracing::error!("Failed to send PushAck: {e}");
-            }
-        });
-
-        // Queue changeset for sequential application in the main loop. Real-time
-        // push only updates peer_db_versions in-memory via max() (above), so no
-        // version is persisted from this path — peer_db_version is None.
+        // Queue the changeset for sequential application in the main loop,
+        // carrying the response channel with it. Neither the `PushAck` nor the
+        // peer's catch-up cursor happens here: both wait for the apply to
+        // commit (see the `remote_changeset_rx` consumer). Acking at receive
+        // time told the sender the push had landed before it had, so a full
+        // queue or a rolled-back apply lost the push for good — the sender
+        // dropped it from its redelivery set, and the advanced cursor made
+        // the next version-vector round skip it too (#122).
+        //
+        // A full queue drops the changeset *with its response channel*: the
+        // sender's request fails instead of being acked, the push stays in
+        // its pending set, and its redelivery tick retries it.
         if let Err(e) = self.remote_changeset_tx.try_send(RemoteChangeset {
             peer,
             peer_site: changeset.site_id,
             peer_db_version: None,
+            push: Some(super::PushReceipt {
+                channel,
+                db_version: changeset.db_version,
+            }),
             effective_topic: effective.clone(),
             changes: changeset.changes,
         }) {
-            tracing::warn!("Remote changeset queue full, dropping push: {e}");
+            tracing::warn!(
+                peer = %peer,
+                "Remote changeset queue full; leaving push un-acked so the sender redelivers it: {e}"
+            );
         }
     }
 
@@ -1325,6 +1324,7 @@ impl EngineRunner {
                         peer,
                         peer_site: peer_site_id,
                         peer_db_version: None,
+                        push: None,
                         effective_topic: effective_for_apply,
                         changes: to_apply,
                     })
@@ -1456,6 +1456,7 @@ impl EngineRunner {
                         peer,
                         peer_site: peer_site_id,
                         peer_db_version: None,
+                        push: None,
                         effective_topic: effective_for_apply,
                         changes: to_apply,
                     })

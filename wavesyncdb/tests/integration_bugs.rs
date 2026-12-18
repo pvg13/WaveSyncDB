@@ -3212,3 +3212,147 @@ async fn test_120_local_write_stamped_above_persisted_bump() {
     task_row("r2").insert(&a).await.unwrap();
     assert!(row_db_version(a.inner(), "r2").await > stamped);
 }
+
+// ===========================================================================
+// #122: an inbound real-time push was acked (and the peer's catch-up cursor
+// advanced to its db_version) BEFORE it was applied. The apply was queued with
+// `try_send` on a bounded queue, so a full queue dropped it after the ack, and
+// an apply that rolled back was acked all the same. The sender then dropped the
+// push from its redelivery set, and the advanced cursor made the next
+// version-vector round skip it too. Only a reconcile round could repair it.
+//
+// Both tests pin `sync_interval` far beyond the test so no periodic
+// version-vector or reconcile round runs: real-time push + its redelivery is
+// the only path that can carry the writes.
+//
+// Seeds 196–199 (196 A / 197 B burst test, 198 A / 199 B rollback test).
+// ===========================================================================
+
+async fn make_task_peer_queue(
+    db_url: &str,
+    topic: &str,
+    seed: u8,
+    queue_capacity: Option<usize>,
+) -> wavesyncdb::WaveSyncDb {
+    let mut builder = WaveSyncDbBuilder::new(db_url, topic)
+        .with_node_id(common::make_node_id(seed))
+        .with_mdns_query_interval(Duration::from_millis(100))
+        .with_mdns_ttl(Duration::from_secs(5))
+        .with_sync_interval(Duration::from_secs(600));
+    if let Some(cap) = queue_capacity {
+        builder = builder.with_remote_apply_queue_capacity(cap);
+    }
+    let peer = builder.build().await.expect("Failed to create peer");
+    peer.schema()
+        .register(task::Entity)
+        .sync()
+        .await
+        .expect("Failed to sync schema");
+    peer
+}
+
+fn unacked_pushes_to(sender: &wavesyncdb::WaveSyncDb, peer_id: &str) -> Option<u64> {
+    sender
+        .network_status()
+        .connected_peers
+        .iter()
+        .find(|p| p.peer_id.0 == peer_id)
+        .map(|p| p.unacked_pushes)
+}
+
+#[tokio::test]
+async fn test_122_push_burst_overflowing_apply_queue_converges() {
+    common::init_test_tracing();
+    let topic = format!("test-122-burst-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(30);
+    const BURST: usize = 120;
+
+    // B's apply queue holds a single changeset, so a burst of pushes is
+    // guaranteed to find it full.
+    let a = make_task_peer_queue(&mem_db("n122_a"), &topic, 196, None).await;
+    let b = make_task_peer_queue(&mem_db("n122_b"), &topic, 197, Some(1)).await;
+
+    // Connected, and the on-connect catch-up has run.
+    task_row("warmup").insert(&a).await.unwrap();
+    assert_eventually("B receives the warm-up row", timeout, || async {
+        task_count(&b).await == 1
+    })
+    .await;
+
+    for i in 0..BURST {
+        task_row(&format!("burst{i}")).insert(&a).await.unwrap();
+    }
+
+    assert_eventually(
+        "every pushed row reaches B despite the full apply queue",
+        timeout,
+        || async { task_count(&b).await == BURST + 1 },
+    )
+    .await;
+    let b_peer = b.network_status().local_peer_id.0.clone();
+    assert_eventually("A's pending pushes to B all acked", timeout, || async {
+        unacked_pushes_to(&a, &b_peer) == Some(0)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_122_rolled_back_push_apply_is_not_acked() {
+    common::init_test_tracing();
+    let topic = format!("test-122-rollback-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(30);
+
+    let a = make_task_peer_queue(&mem_db("n122_ra"), &topic, 198, None).await;
+    let b = make_task_peer_queue(&mem_db("n122_rb"), &topic, 199, None).await;
+    let b_peer = b.network_status().local_peer_id.0.clone();
+
+    task_row("warmup").insert(&a).await.unwrap();
+    assert_eventually("B receives the warm-up row", timeout, || async {
+        task_count(&b).await == 1
+    })
+    .await;
+    assert_eventually("warm-up push acked", timeout, || async {
+        unacked_pushes_to(&a, &b_peer) == Some(0)
+    })
+    .await;
+
+    // Make B's apply of one specific row fail, rolling the transaction back.
+    b.inner()
+        .execute_unprepared(
+            "CREATE TRIGGER t122_poison BEFORE INSERT ON tasks \
+             WHEN NEW.id = 'poison' BEGIN SELECT RAISE(ABORT, 'poisoned'); END",
+        )
+        .await
+        .unwrap();
+
+    task_row("poison").insert(&a).await.unwrap();
+
+    // Several redelivery ticks (3s): every attempt rolls back, so A must
+    // never be told the push arrived.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert_eq!(task_count(&b).await, 1, "poisoned row must not be applied");
+    assert_eq!(
+        unacked_pushes_to(&a, &b_peer),
+        Some(1),
+        "A was acked for a push whose apply rolled back on B"
+    );
+
+    // Once B can apply it, A's redelivery carries it and the ack clears.
+    b.inner()
+        .execute_unprepared("DROP TRIGGER t122_poison")
+        .await
+        .unwrap();
+    assert_eventually("redelivered push lands on B", timeout, || async {
+        task::Entity::find_by_id("poison".to_string())
+            .one(&b)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+    assert_eventually("A's push to B acked after the commit", timeout, || async {
+        unacked_pushes_to(&a, &b_peer) == Some(0)
+    })
+    .await;
+}

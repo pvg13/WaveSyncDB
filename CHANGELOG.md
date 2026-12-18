@@ -28,6 +28,16 @@
   in-memory counter, the shared cache and the persisted counter, and is
   persisted in that transaction. The shared cache only moves forward, and a
   late Lamport persist can no longer lower the stored counter.
+- **A real-time push is acked only after it commits (#122).** The receiver
+  sent `PushAck` and raised its catch-up cursor for the sender before the
+  push was applied. When the 32-slot apply queue was full the push was
+  dropped after the ack, and an apply that rolled back was acked too. The
+  sender then stopped redelivering it, and the next version-vector round
+  skipped it. The ack now comes from the apply loop once the transaction has
+  committed; a full queue or a rollback leaves the request unanswered, so the
+  sender's redelivery retries it. The push path raises the in-memory cursor
+  only when the push's version directly follows it, so the cursor never
+  claims versions this node doesn't hold.
 
 No wire-protocol or on-disk-format change.
 

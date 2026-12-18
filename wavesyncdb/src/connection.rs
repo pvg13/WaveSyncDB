@@ -2009,6 +2009,8 @@ pub struct WaveSyncDbBuilder {
     /// Ack-threshold mailbox dial (#107). Default `None` (always-append);
     /// see `with_mailbox_append_after`.
     mailbox_append_after: Option<std::time::Duration>,
+    /// Remote-apply queue capacity; see `with_remote_apply_queue_capacity`.
+    remote_apply_queue_capacity: usize,
     /// Whether the on-disk group-key cache is enabled. iOS only — see
     /// `with_group_key_cache`.
     group_key_cache_enabled: bool,
@@ -2054,6 +2056,7 @@ impl WaveSyncDbBuilder {
             ios_unspecified_quic_bind: defaults.ios_unspecified_quic_bind,
             mailbox_enabled: defaults.mailbox_enabled,
             mailbox_append_after: defaults.mailbox_append_after,
+            remote_apply_queue_capacity: defaults.remote_apply_queue_capacity,
             group_key_cache_enabled: true,
             key_cache_load_only: false,
             key_cache_load_only_miss: false,
@@ -2235,6 +2238,16 @@ impl WaveSyncDbBuilder {
     /// guarantee, just delayed by `delay`. Off by default (always-append).
     pub fn with_mailbox_append_after(mut self, delay: std::time::Duration) -> Self {
         self.mailbox_append_after = Some(delay);
+        self
+    }
+
+    /// Test support, not a tuning knob: capacity of the engine's
+    /// remote-apply queue (default 32). Tests shrink it to force the
+    /// queue-full path, where an inbound push is left un-acked so the sender
+    /// redelivers it.
+    #[doc(hidden)]
+    pub fn with_remote_apply_queue_capacity(mut self, capacity: usize) -> Self {
+        self.remote_apply_queue_capacity = capacity.max(1);
         self
     }
 
@@ -2661,6 +2674,7 @@ impl WaveSyncDbBuilder {
             ios_unspecified_quic_bind: self.ios_unspecified_quic_bind,
             mailbox_enabled: self.mailbox_enabled,
             mailbox_append_after: self.mailbox_append_after,
+            remote_apply_queue_capacity: self.remote_apply_queue_capacity,
         };
 
         // Diagnostics counters are owned jointly by the engine task (writer)
