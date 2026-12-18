@@ -2037,6 +2037,41 @@ async fn apply_remote_column_changes(
 ) -> Result<(bool, bool, Vec<(String, serde_json::Value)>), sea_orm::DbErr> {
     let exists = row_exists(db, table, &meta.primary_key_column, pk).await;
 
+    // SECURITY (WSDB-PoC-1): the column id arrives unauthenticated over the
+    // network and is interpolated into raw SQL further down. A cell for a
+    // column that isn't registered is never applied here — but it is NOT
+    // discarded either. This fires both for a hostile injected column id and
+    // for the entirely benign staged rollout (a peer already on a build that
+    // added this column, us not yet), and the two are indistinguishable here.
+    // Dropping the cell loses it permanently: `increment_db_version` has
+    // already run for this chunk, so we ack past the sender's watermark and it
+    // never re-derives the change — not even after we're upgraded (#117).
+    //
+    // Quarantine it instead and replay on registration. The write lands in the
+    // same transaction as the `db_version` advance that strands it, so a crash
+    // can't separate the two. Errors propagate: rolling the chunk back leaves
+    // the changeset to be re-delivered, which is the fail-closed direction.
+    //
+    // This runs BEFORE the tombstone gate below (#129): that gate can only see
+    // registered columns, so it may judge the delete dominant for a cell that
+    // actually belongs to a later re-insert whose other cells arrive in another
+    // changeset (RBSR ranges can split a row). The replay goes through this
+    // same function once the column is registered, where the tombstone gate
+    // then adjudicates the cell with its real col_version — a cell the delete
+    // truly dominates is discarded at that point, one that outlives it revives
+    // the row, exactly as on a peer that already knew the column.
+    for change in row_changes {
+        if !meta.columns.iter().any(|c| c == &change.cid.0) {
+            tracing::warn!(
+                "Deferring remote change for unregistered column: {}/{}/{}",
+                table,
+                pk,
+                change.cid.0
+            );
+            crate::deferred::quarantine(db, change, crate::deferred::now_secs()).await?;
+        }
+    }
+
     // N8: adjudicate the row against a local tombstone BEFORE applying columns.
     // If this replica deleted the row, an incoming column edit either provably
     // outlives the delete (clear the tombstone and let the row survive) or does
@@ -2086,27 +2121,7 @@ async fn apply_remote_column_changes(
         // corrupt convergence state without producing any user-table
         // write (the original WSDB-PoC-1).
         if !meta.columns.iter().any(|c| c == &change.cid.0) {
-            // Not applied — but NOT discarded. This branch fires both for a
-            // hostile injected column id and for the entirely benign staged
-            // rollout (a peer already on a build that added this column, us not
-            // yet), and the two are indistinguishable here. Dropping the cell
-            // outright loses it permanently: `increment_db_version` has already
-            // run for this chunk, so we ack past the sender's watermark and it
-            // never re-derives the change — not even after we're upgraded and
-            // the column becomes registered (#117).
-            //
-            // Quarantine it instead and replay on registration. The write lands
-            // in the same transaction as the `db_version` advance that strands
-            // it, so a crash can't separate the two. Errors propagate: rolling
-            // the chunk back leaves the changeset to be re-delivered, which is
-            // the fail-closed direction.
-            tracing::warn!(
-                "Deferring remote change for unregistered column: {}/{}/{}",
-                table,
-                pk,
-                change.cid.0
-            );
-            crate::deferred::quarantine(db, change, crate::deferred::now_secs()).await?;
+            // Unregistered: already quarantined above, never applied here.
             continue;
         }
         if change.cid.0 == meta.primary_key_column {
@@ -2555,6 +2570,85 @@ mod tests {
                 .as_ref()
                 .is_some_and(|cv| cv.iter().any(|(c, v)| c.0 == "title" && v == "renewed"))
         );
+    }
+
+    // ── #129 / #117: unregistered cells behind a local tombstone ──
+
+    /// A cell for a column this build doesn't know yet, arriving for a row this
+    /// replica holds a tombstone for, must be quarantined — not dropped — even
+    /// though the registered-column view says the delete dominates. The cell
+    /// may belong to a re-insert whose other cells arrive in a later changeset
+    /// (RBSR ranges can split a row); once those resurrect the row and the
+    /// column is registered, the replay must restore the value.
+    #[tokio::test]
+    async fn unregistered_cell_behind_tombstone_is_quarantined_and_replays_129() {
+        let (db, registry) = setup_engine_test_db().await;
+        seed_task(&db, &registry, "t1").await;
+        // Remote delete at cl 2 — the row is now tombstoned here.
+        apply_collect(&db, &registry, &[task_change("t1", "__deleted", None, 2)]).await;
+        assert_eq!(task_title(&db, "t1").await, None);
+
+        // The re-insert (cv 3) from an upgraded peer arrives split: first the
+        // cell for the column we don't have yet...
+        apply_collect(
+            &db,
+            &registry,
+            &[task_change(
+                "t1",
+                "extra",
+                Some(serde_json::json!("new-col")),
+                3,
+            )],
+        )
+        .await;
+        assert_eq!(
+            crate::deferred::count_for_table(&db, "tasks")
+                .await
+                .unwrap(),
+            1,
+            "the unregistered cell must be quarantined, not dropped"
+        );
+
+        // ...then the registered cells, which outlive the delete and revive it.
+        apply_collect(
+            &db,
+            &registry,
+            &[
+                task_change("t1", "title", Some(serde_json::json!("back")), 3),
+                task_change("t1", "done", Some(serde_json::json!(0)), 3),
+            ],
+        )
+        .await;
+        assert_eq!(task_title(&db, "t1").await.as_deref(), Some("back"));
+
+        // Upgrade: the column becomes known and the quarantine replays.
+        db.execute_unprepared("ALTER TABLE tasks ADD COLUMN extra TEXT")
+            .await
+            .unwrap();
+        let columns: Vec<String> = ["id", "title", "done", "extra"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        registry.register(TableMeta {
+            table_name: "tasks".to_string(),
+            primary_key_column: "id".to_string(),
+            columns: columns.clone(),
+            delete_policy: crate::messages::DeletePolicy::default(),
+        });
+        let (replay, _) = crate::deferred::load_replayable(&db, "tasks", &columns)
+            .await
+            .unwrap();
+        let changes: Vec<ColumnChange> = replay.into_iter().map(|(_, c)| c).collect();
+        apply_collect(&db, &registry, &changes).await;
+        let extra: Option<String> = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT extra FROM tasks WHERE id = 't1'".to_string(),
+            ))
+            .await
+            .unwrap()
+            .and_then(|r| r.try_get("", "extra").ok());
+        assert_eq!(extra.as_deref(), Some("new-col"));
     }
 
     // ── #129: a clock-read error during apply must fail closed ──

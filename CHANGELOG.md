@@ -4,6 +4,15 @@
 
 ### Fixed
 
+- **A new column's value is kept even when it arrives for a row deleted
+  here (#129, follow-up to #117).** During a staged rollout, a cell for a
+  column this build doesn't know yet was dropped instead of quarantined if
+  the row was locally deleted: the delete check only looked at known
+  columns. When that cell belonged to a re-insert whose other cells arrived
+  separately, the row came back without it, permanently. Such cells are now
+  quarantined as well; on upgrade they replay through the normal path, where
+  a cell the delete really dominates is still discarded.
+
 - **Synced row values are no longer written to the log at INFO (#129).**
   Every inbound sync request was logged with its full contents, so pushed
   changesets (row values included) landed in logcat / os_log. The INFO line
