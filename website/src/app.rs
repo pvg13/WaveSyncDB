@@ -10,27 +10,37 @@ const OG_IMAGE: Asset = asset!("/assets/og.png");
 const SITE_URL: &str = "https://wavesyncdb.com";
 const SITE_DESCRIPTION: &str = "Local-first SQLite that syncs itself. Drop-in SeaORM connection with per-column CRDTs and P2P sync over libp2p.";
 
-#[derive(Clone, Routable, PartialEq, Debug)]
-pub enum Route {
-    #[layout(Layout)]
-    #[route("/")]
-    Home {},
-    #[route("/docs")]
-    DocsIndex {},
-    #[route("/docs/:slug")]
-    DocPage { slug: String },
-    #[route("/examples")]
-    Examples {},
-    #[route("/benchmarks")]
-    Benchmarks {},
-    #[route("/demo")]
-    TodoDemo {},
-    #[route("/sync-demo")]
-    SyncDemo {},
-    #[end_layout]
-    #[route("/:..route")]
-    NotFound { route: Vec<String> },
+// The `Routable` derive generates a match arm that newer compilers (seen on
+// 1.100) flag as unreachable, and CI's `-D warnings` turns that into an error.
+// An `allow` on the enum does not reach the generated impls, so the enum lives
+// alone in this module and the allow covers exactly the derive output.
+#[allow(unreachable_code)]
+mod routes {
+    use super::*;
+
+    #[derive(Clone, Routable, PartialEq, Debug)]
+    pub enum Route {
+        #[layout(Layout)]
+        #[route("/")]
+        Home {},
+        #[route("/docs")]
+        DocsIndex {},
+        #[route("/docs/:slug")]
+        DocPage { slug: String },
+        #[route("/examples")]
+        Examples {},
+        #[route("/benchmarks")]
+        Benchmarks {},
+        #[route("/demo")]
+        TodoDemo {},
+        #[route("/sync-demo")]
+        SyncDemo {},
+        #[end_layout]
+        #[route("/:..route")]
+        NotFound { route: Vec<String> },
+    }
 }
+pub use routes::Route;
 
 #[component]
 fn Layout() -> Element {
