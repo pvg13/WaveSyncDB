@@ -237,7 +237,6 @@ async fn test_n3_delete_reinsert_preserves_col_version() {
         id: Set(pk.to_string()),
         title: Set("First".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -259,7 +258,6 @@ async fn test_n3_delete_reinsert_preserves_col_version() {
         id: Set(pk.to_string()),
         title: Set("Second".into()),
         completed: Set(true),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -309,7 +307,6 @@ async fn test_m12_update_with_unicode_column_values() {
         id: Set(pk.to_string()),
         title: Set("ascii".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -367,7 +364,6 @@ async fn test_n4_db_version_persist_failure_returns_error() {
         id: Set("t1".to_string()),
         title: Set("first".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -407,7 +403,6 @@ async fn test_n4_db_version_persist_failure_returns_error() {
         id: Set("t2".to_string()),
         title: Set("second".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await;
@@ -426,7 +421,6 @@ async fn test_n4_db_version_persist_failure_returns_error() {
         id: Set("t3".to_string()),
         title: Set("third".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -602,7 +596,6 @@ async fn test_r1_no_passphrase_never_verified() {
         id: Set("r1c-task".to_string()),
         title: Set("no-pass".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -776,7 +769,6 @@ async fn test_r5_identity_not_sent_without_passphrase() {
         id: Set("r5c-task".to_string()),
         title: Set("no-pass-id".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -832,7 +824,6 @@ async fn test_out_of_order_insert_update_convergence() {
         id: Set(pk.clone()),
         title: Set("original".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -889,7 +880,6 @@ async fn test_peer_version_hydration_no_missed_changes_across_restart() {
             id: Set(id.to_string()),
             title: Set(format!("task-{id}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&peer_a)
         .await
@@ -913,7 +903,6 @@ async fn test_peer_version_hydration_no_missed_changes_across_restart() {
         id: Set("d".to_string()),
         title: Set("task-d".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -962,7 +951,6 @@ async fn test_h6_graceful_shutdown_flushes_pending_writes() {
         id: Set("h6-warmup".to_string()),
         title: Set("warmup".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&writer)
     .await
@@ -986,7 +974,6 @@ async fn test_h6_graceful_shutdown_flushes_pending_writes() {
             id: Set(id.clone()),
             title: Set(format!("task {i}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&writer)
         .await
@@ -1051,7 +1038,6 @@ async fn test_n2_shadow_failure_fails_closed_on_delete() {
         id: Set("t1".to_string()),
         title: Set("first".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -1099,7 +1085,6 @@ async fn test_84_relay_cost_telemetry_classifies_direct() {
         id: Set("rc-1".to_string()),
         title: Set("hi".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&a)
     .await
@@ -1166,7 +1151,6 @@ async fn test_82_reconcile_proves_convergence() {
         id: Set("r1".to_string()),
         title: Set("hello".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&a)
     .await
@@ -1244,7 +1228,6 @@ async fn test_82_rbsr_repairs_divergence_without_version_vector() {
                 id: Set(format!("g{i:03}")),
                 title: Set(format!("ghost-{i}")),
                 completed: Set(i % 2 == 0),
-                ..Default::default()
             }
             .insert(&writer)
             .await
@@ -1342,7 +1325,6 @@ async fn test_81_pending_push_redelivers_to_late_peer() {
         id: Set("p1".to_string()),
         title: Set("late-joiner".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&a)
     .await
@@ -1581,7 +1563,6 @@ async fn test_trigger_capture_no_echo_loop() {
             id: Set(format!("t{i}")),
             title: Set(format!("task {i}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&a)
         .await
@@ -1664,7 +1645,6 @@ async fn test_trigger_capture_bypass_write_reaches_peer() {
         id: Set("normal".into()),
         title: Set("visible write".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&a)
     .await
@@ -1696,7 +1676,6 @@ async fn test_trigger_capture_insert_or_replace_syncs() {
         id: Set("r1".into()),
         title: Set("original".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&a)
     .await
@@ -1923,7 +1902,6 @@ async fn test_capture_repair_after_trigger_loss_96() {
             id: Set(id.into()),
             title: Set(format!("t-{id}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&a)
         .await

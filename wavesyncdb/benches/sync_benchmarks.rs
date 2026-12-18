@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, EntityTrait, Set};
 use uuid::Uuid;
-use wavesyncdb::{NodeId, WaveSyncDb, WaveSyncDbBuilder};
+use wavesyncdb::{NodeId, WaveSyncDbBuilder};
 
 // ── Test entity ──
 
@@ -52,7 +52,6 @@ async fn main() {
     bench_write_overhead().await;
     bench_read_overhead().await;
     bench_shadow_table_cost().await;
-    bench_sql_parsing().await;
     bench_sync_propagation().await;
     bench_conflict_resolution().await;
     bench_batch_writes().await;
@@ -110,7 +109,6 @@ async fn bench_write_overhead() {
             id: Set(format!("sync-{i}")),
             title: Set(format!("Task {i}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&sync_db)
         .await
@@ -153,7 +151,6 @@ async fn bench_read_overhead() {
             id: Set(format!("read-{i}")),
             title: Set(format!("Task {i}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&db)
         .await
@@ -216,37 +213,6 @@ async fn bench_shadow_table_cost() {
     println!();
 }
 
-/// Measure SQL parsing speed (classify_write + parse_write_full).
-async fn bench_sql_parsing() {
-    println!("--- SQL Parsing ---");
-
-    let n = 10_000u32;
-    let sql =
-        "INSERT INTO \"tasks\" (\"id\", \"title\", \"completed\") VALUES ('task-1', 'Buy milk', 0)";
-
-    let start = Instant::now();
-    for _ in 0..n {
-        let _ = wavesyncdb::classify_write(sql);
-    }
-    let classify_elapsed = start.elapsed();
-
-    let start = Instant::now();
-    for _ in 0..n {
-        let _ = wavesyncdb::parse_write_full(sql, "id");
-    }
-    let parse_elapsed = start.elapsed();
-
-    println!(
-        "  classify_write:   {n} calls in {classify_elapsed:?} ({:?}/op)",
-        classify_elapsed / n
-    );
-    println!(
-        "  parse_write_full: {n} calls in {parse_elapsed:?} ({:?}/op)",
-        parse_elapsed / n
-    );
-    println!();
-}
-
 /// Measure end-to-end sync propagation between two peers.
 async fn bench_sync_propagation() {
     println!("--- Sync Propagation (peer-to-peer via mDNS) ---");
@@ -279,7 +245,7 @@ async fn bench_sync_propagation() {
     let discovery_start = Instant::now();
     loop {
         let status = peer_a.network_status();
-        if status.connected_peers.len() > 0 {
+        if !status.connected_peers.is_empty() {
             break;
         }
         if discovery_start.elapsed() > Duration::from_secs(10) {
@@ -301,7 +267,6 @@ async fn bench_sync_propagation() {
         id: Set(id.clone()),
         title: Set("Benchmark task".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -381,7 +346,6 @@ async fn bench_batch_writes() {
                 id: Set(format!("batch-{i}")),
                 title: Set(format!("Task {i}")),
                 completed: Set(false),
-                ..Default::default()
             }
             .insert(&db)
             .await

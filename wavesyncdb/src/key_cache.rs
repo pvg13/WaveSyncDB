@@ -126,6 +126,8 @@ pub(crate) fn save_group_key(dir: &Path, topic_name: &str, key: &[u8; 32]) {
             path.display()
         );
         let _ = std::fs::remove_file(&tmp_path);
+        // Needed on iOS, where file protection is applied below.
+        #[cfg_attr(not(target_os = "ios"), allow(clippy::needless_return))]
         return;
     }
 

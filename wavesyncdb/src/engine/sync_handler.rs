@@ -2912,18 +2912,21 @@ mod tests {
             registry: &notif_registry,
             tx: &notif_tx,
         };
-        apply_remote_changeset(
-            &db,
-            &change_tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Remote {
-                peer_site: NodeId([9u8; 16]),
-            },
-            Some(ctx),
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &change_tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Remote {
+                    peer_site: NodeId([9u8; 16]),
+                },
+                Some(ctx),
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let got = notif_rx.try_recv();
         assert!(
@@ -3027,18 +3030,21 @@ mod tests {
             registry: &notif_registry,
             tx: &notif_tx,
         };
-        apply_remote_changeset(
-            &db,
-            &change_tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Remote {
-                peer_site: NodeId([9u8; 16]),
-            },
-            Some(ctx),
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &change_tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Remote {
+                    peer_site: NodeId([9u8; 16]),
+                },
+                Some(ctx),
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let got = notif_rx.try_recv();
         assert!(
@@ -3099,21 +3105,24 @@ mod tests {
         changes: &[ColumnChange],
     ) {
         let (change_tx, _crx) = broadcast::channel::<ChangeNotification>(16);
-        apply_remote_changeset(
-            db,
-            &change_tx,
-            registry,
-            changes,
-            None,
-            crate::messages::ChangeSource::Remote {
-                peer_site: NodeId([9u8; 16]),
-            },
-            Some(NotifyCtx {
-                registry: notif_registry,
-                tx: notif_tx,
-            }),
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                db,
+                &change_tx,
+                registry,
+                changes,
+                None,
+                crate::messages::ChangeSource::Remote {
+                    peer_site: NodeId([9u8; 16]),
+                },
+                Some(NotifyCtx {
+                    registry: notif_registry,
+                    tx: notif_tx,
+                }),
+            )
+            .await,
+            "remote apply must commit"
+        );
     }
 
     /// #103 REGRESSION — a catch-up path (RBSR cell ranges, mailbox heal
@@ -3355,16 +3364,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // Row untouched.
         use sea_orm::ConnectionTrait;
@@ -3428,16 +3440,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         use sea_orm::ConnectionTrait;
         // Original row still exists with its real PK.
@@ -3505,18 +3520,21 @@ mod tests {
             },
         ];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Remote {
-                peer_site: NodeId([7u8; 16]),
-            },
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Remote {
+                    peer_site: NodeId([7u8; 16]),
+                },
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         use sea_orm::ConnectionTrait;
         let row = db
@@ -3564,16 +3582,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         use sea_orm::ConnectionTrait;
         let row = db
@@ -3606,16 +3627,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
         assert!(
             rx.try_recv().is_err(),
             "Should not receive notification for unregistered table"
@@ -3666,16 +3690,19 @@ mod tests {
             },
         ];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let notif = rx.try_recv().expect("Expected a ChangeNotification");
         assert_eq!(notif.table, "tasks");
@@ -3717,18 +3744,21 @@ mod tests {
             db_version: 0,
             deleted_ts: None,
         }];
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Remote {
-                peer_site: NodeId([2u8; 16]),
-            },
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Remote {
+                    peer_site: NodeId([2u8; 16]),
+                },
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // The remote row landed...
         let row = db
@@ -3778,16 +3808,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let notif = rx.try_recv().expect("Expected a ChangeNotification");
         assert_eq!(notif.table, "tasks");
@@ -3843,16 +3876,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let result = db
             .query_one_raw(sea_orm::Statement::from_string(
@@ -3902,16 +3938,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let result = db
             .query_one_raw(sea_orm::Statement::from_string(
@@ -3979,16 +4018,19 @@ mod tests {
             },
         ];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let result = db
             .query_one_raw(sea_orm::Statement::from_string(
@@ -4040,16 +4082,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // Row should still exist
         let exists = row_exists(&db, "tasks", "id", "dlcl-1").await;
@@ -4099,16 +4144,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let exists = row_exists(&db, "tasks", "id", "dw-1").await;
         assert!(!exists, "DeleteWins: tie should delete the row");
@@ -4158,16 +4206,19 @@ mod tests {
             deleted_ts: None,
         }];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         let exists = row_exists(&db, "tasks", "id", "aw-1").await;
         assert!(exists, "AddWins: tie should keep the row");
@@ -4208,16 +4259,19 @@ mod tests {
             db_version: 0,
             deleted_ts: None,
         }];
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &delete_changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &delete_changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
         assert!(!row_exists(&db, "tasks", "id", "iad-1").await);
 
         // Now apply remote insert with higher versions (N3 regression)
@@ -4259,16 +4313,19 @@ mod tests {
                 deleted_ts: None,
             },
         ];
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &insert_changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &insert_changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         assert!(
             row_exists(&db, "tasks", "id", "iad-1").await,
@@ -4366,16 +4423,19 @@ mod tests {
             },
         ];
 
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         assert!(row_exists(&db, "tasks", "id", "mr-1").await);
         assert!(row_exists(&db, "tasks", "id", "mr-2").await);
@@ -4419,16 +4479,19 @@ mod tests {
             db_version: 0,
             deleted_ts: None,
         }];
-        apply_remote_changeset(
-            &db_a,
-            &tx_a,
-            &registry_a,
-            &b_changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db_a,
+                &tx_a,
+                &registry_a,
+                &b_changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // Simulate Peer B's DB: has B's data locally, receives A's data
         let (db_b, registry_b) = setup_engine_test_db().await;
@@ -4461,16 +4524,19 @@ mod tests {
             db_version: 0,
             deleted_ts: None,
         }];
-        apply_remote_changeset(
-            &db_b,
-            &tx_b,
-            &registry_b,
-            &a_changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db_b,
+                &tx_b,
+                &registry_b,
+                &a_changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // Both peers should converge to the same value
         let result_a = db_a
@@ -4542,16 +4608,19 @@ mod tests {
             db_version: 0,
             deleted_ts: None,
         }];
-        apply_remote_changeset(
-            &db_a,
-            &tx_a,
-            &registry_a,
-            &b_changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db_a,
+                &tx_a,
+                &registry_a,
+                &b_changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // A's changes arrive at B (col_version=3 > 2, should win)
         let a_changes = vec![ColumnChange {
@@ -4566,16 +4635,19 @@ mod tests {
             db_version: 0,
             deleted_ts: None,
         }];
-        apply_remote_changeset(
-            &db_b,
-            &tx_b,
-            &registry_b,
-            &a_changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db_b,
+                &tx_b,
+                &registry_b,
+                &a_changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // Both should converge to A-latest (higher col_version)
         let result_a = db_a
@@ -4651,16 +4723,19 @@ mod tests {
             db_version: 0,
             deleted_ts: None,
         }];
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &update_changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &update_changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // Row should NOT exist
         assert!(
@@ -4719,16 +4794,19 @@ mod tests {
                 deleted_ts: None,
             },
         ];
-        apply_remote_changeset(
-            &db,
-            &tx,
-            &registry,
-            &insert_changes,
-            None,
-            crate::messages::ChangeSource::Local,
-            None,
-        )
-        .await;
+        assert!(
+            apply_remote_changeset(
+                &db,
+                &tx,
+                &registry,
+                &insert_changes,
+                None,
+                crate::messages::ChangeSource::Local,
+                None,
+            )
+            .await,
+            "remote apply must commit"
+        );
 
         // Row should now exist with INSERT's values (shadow was clean, so cv=1 wins)
         assert!(

@@ -52,7 +52,6 @@ async fn test_update_propagation() {
         id: Set(id.clone()),
         title: Set("Original".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -123,7 +122,6 @@ async fn test_delete_propagation() {
         id: Set(id.clone()),
         title: Set("To Delete".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -195,7 +193,6 @@ async fn test_concurrent_same_column_higher_version_wins() {
         id: Set(id.clone()),
         title: Set("Original".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -275,7 +272,6 @@ async fn test_concurrent_different_columns_both_survive() {
         id: Set(id.clone()),
         title: Set("Original".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -370,7 +366,6 @@ async fn test_bidirectional_sync() {
         id: Set("task-a".to_string()),
         title: Set("From A".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -381,7 +376,6 @@ async fn test_bidirectional_sync() {
         id: Set("task-b".to_string()),
         title: Set("From B".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -442,7 +436,6 @@ async fn test_three_peer_convergence() {
             id: Set(format!("peer-{}-task", i)),
             title: Set(format!("Task from peer {}", i)),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(peer)
         .await
@@ -502,7 +495,6 @@ async fn test_delete_then_reinsert_same_pk() {
         id: Set(pk.to_string()),
         title: Set("First".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -541,7 +533,6 @@ async fn test_delete_then_reinsert_same_pk() {
         id: Set(pk.to_string()),
         title: Set("Reinserted".into()),
         completed: Set(true),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -589,7 +580,6 @@ async fn test_three_peer_same_column_deterministic_winner() {
         id: Set(pk.clone()),
         title: Set("Original".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -680,7 +670,6 @@ async fn test_three_peer_different_columns_all_survive() {
         id: Set(pk.clone()),
         title: Set("Original".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -776,7 +765,6 @@ async fn test_burst_inserts_all_propagate() {
             id: Set(format!("burst-{i}")),
             title: Set(format!("Task {i}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&peer_a)
         .await
@@ -819,7 +807,6 @@ async fn test_large_payload_sync() {
         id: Set(pk.clone()),
         title: Set(big_title.clone()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -956,7 +943,6 @@ async fn test_add_wins_policy_integration() {
         id: Set(pk.clone()),
         title: Set("keep-me".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1026,7 +1012,6 @@ async fn test_concurrent_delete_vs_update() {
         id: Set(pk.clone()),
         title: Set("Original".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1099,7 +1084,6 @@ async fn test_remote_delete_then_reinsert() {
         id: Set(pk.to_string()),
         title: Set("First".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1142,7 +1126,6 @@ async fn test_remote_delete_then_reinsert() {
         id: Set(pk.to_string()),
         title: Set("Reborn".into()),
         completed: Set(true),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1212,7 +1195,6 @@ async fn test_multi_table_sync() {
         id: Set("mt-task-a".to_string()),
         title: Set("Task from A".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1221,7 +1203,6 @@ async fn test_multi_table_sync() {
     note::ActiveModel {
         id: Set("mt-note-a".to_string()),
         body: Set("Note from A".into()),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1231,7 +1212,6 @@ async fn test_multi_table_sync() {
     note::ActiveModel {
         id: Set("mt-note-b".to_string()),
         body: Set("Note from B".into()),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -1309,7 +1289,6 @@ async fn test_network_partition_merge() {
         id: Set(pk.to_string()),
         title: Set("From-Group-X".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1320,7 +1299,6 @@ async fn test_network_partition_merge() {
         id: Set(pk.to_string()),
         title: Set("From-Group-Y".into()),
         completed: Set(true),
-        ..Default::default()
     }
     .insert(&peer_c)
     .await
@@ -1435,7 +1413,6 @@ async fn test_multiple_updates_before_sync() {
         id: Set(pk.clone()),
         title: Set("v0".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1485,7 +1462,6 @@ async fn test_insert_delete_before_sync() {
         id: Set(pk.clone()),
         title: Set("ephemeral".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1543,7 +1519,6 @@ async fn test_retention_aging_no_reconcile_churn() {
         id: Set("doomed".into()),
         title: Set("short-lived".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(a)
     .await
@@ -1620,7 +1595,6 @@ async fn test_fresh_peer_after_physical_gc_converges() {
             id: Set(id.into()),
             title: Set(title.into()),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&a)
         .await

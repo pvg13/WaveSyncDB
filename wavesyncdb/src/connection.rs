@@ -713,6 +713,8 @@ impl WaveSyncDb {
     /// change (#112), where no lifecycle edge exists and the old sockets
     /// are dead by definition. Holds only channel senders (no node `Arc`)
     /// for the same teardown-safety reasons as `resume_trigger`.
+    // Only the Dioxus hooks call this; without that feature it is unused.
+    #[cfg_attr(not(feature = "dioxus"), allow(dead_code))]
     pub(crate) fn transition_trigger(&self) -> impl Fn() + Clone + Send + 'static {
         let cmd_tx = self.inner.node.cmd_tx.clone();
         let refresh_tx = self.inner.node.refresh_tx.clone();

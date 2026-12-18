@@ -303,7 +303,7 @@ pub(crate) async fn purge(db: &impl ConnectionTrait, ids: &[i64]) -> Result<(), 
 pub(crate) async fn count_for_table(db: &impl ConnectionTrait, table: &str) -> Result<i64, DbErr> {
     Ok(CountRow::find_by_statement(Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Sqlite,
-        &format!("SELECT COUNT(*) AS n FROM {DEFERRED_TABLE} WHERE tbl = $1"),
+        format!("SELECT COUNT(*) AS n FROM {DEFERRED_TABLE} WHERE tbl = $1"),
         [table.into()],
     ))
     .one(db)
@@ -439,7 +439,7 @@ mod tests {
             let encoded = serde_json::to_string(&c).unwrap();
             db.execute_raw(Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Sqlite,
-                &format!(
+                format!(
                     "INSERT INTO {DEFERRED_TABLE} (tbl, pk, cid, change, stored_at)
                      VALUES ($1, $2, $3, $4, $5)"
                 ),
@@ -478,7 +478,7 @@ mod tests {
         let db = test_db().await;
         db.execute_raw(Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Sqlite,
-            &format!(
+            format!(
                 "INSERT INTO {DEFERRED_TABLE} (tbl, pk, cid, change, stored_at)
                  VALUES ('tasks', 'r1', 'outcome', 'not json', 100)"
             ),

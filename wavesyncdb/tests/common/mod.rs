@@ -1,3 +1,7 @@
+// Shared by every integration-test binary; each uses only a subset of the
+// helpers, so the rest are "unused" from that binary's point of view.
+#![allow(dead_code)]
+
 use std::future::Future;
 use std::time::{Duration, Instant};
 

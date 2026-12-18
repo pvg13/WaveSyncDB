@@ -38,7 +38,6 @@
 // file must be excluded from wasm32 test builds.
 #![cfg(all(feature = "web", not(target_arch = "wasm32")))]
 
-#[allow(dead_code)]
 mod common;
 mod web_common;
 

@@ -32,7 +32,6 @@ async fn test_wavesyncdb_basic_crud() {
         id: Set(Uuid::new_v4().to_string()),
         title: Set("Buy milk".into()),
         completed: Set(false),
-        ..Default::default()
     };
     let inserted = new_task.insert(&db).await.expect("Failed to insert");
     assert_eq!(inserted.title, "Buy milk");
@@ -115,7 +114,6 @@ async fn test_wavesyncdb_change_notifications() {
         id: Set(Uuid::new_v4().to_string()),
         title: Set("Test notification".into()),
         completed: Set(false),
-        ..Default::default()
     };
     let _ = new_task.insert(&db).await.expect("Failed to insert");
 
@@ -163,7 +161,6 @@ async fn test_fresh_peer_receives_snapshot() {
         id: Set(id1.clone()),
         title: Set("Task One".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -172,7 +169,6 @@ async fn test_fresh_peer_receives_snapshot() {
         id: Set(id2.clone()),
         title: Set("Task Two".into()),
         completed: Set(true),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -261,7 +257,6 @@ async fn test_offline_peer_receives_updates_on_reconnect() {
         id: Set(Uuid::new_v4().to_string()),
         title: Set("before-offline".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -284,7 +279,6 @@ async fn test_offline_peer_receives_updates_on_reconnect() {
         id: Set(Uuid::new_v4().to_string()),
         title: Set("while-offline".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -358,7 +352,6 @@ async fn test_registry_ready_fires_before_discovery() {
         id: Set(Uuid::new_v4().to_string()),
         title: Set("registry-test".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -429,7 +422,6 @@ async fn test_sync_with_matching_passphrase() {
         id: Set(id.clone()),
         title: Set("auth-task".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -499,7 +491,6 @@ async fn test_sync_with_mismatched_passphrase() {
         id: Set(Uuid::new_v4().to_string()),
         title: Set("should-not-sync".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -565,7 +556,6 @@ async fn test_sync_one_passphrase_one_not() {
         id: Set(Uuid::new_v4().to_string()),
         title: Set("mixed-task".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -648,7 +638,6 @@ async fn test_same_db_reconnection_sync() {
         id: Set(id_initial.clone()),
         title: Set("initial-task".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&mobile)
     .await
@@ -673,7 +662,6 @@ async fn test_same_db_reconnection_sync() {
         id: Set(id_offline.clone()),
         title: Set("while-mobile-offline".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&desktop)
     .await
@@ -791,7 +779,6 @@ async fn test_resume_sync() {
         id: Set(id_initial.clone()),
         title: Set("initial".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -816,7 +803,6 @@ async fn test_resume_sync() {
         id: Set(id_after.clone()),
         title: Set("after-resume".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -883,7 +869,6 @@ async fn test_empty_table_sync() {
         id: Set("after-empty".to_string()),
         title: Set("Arrived".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -923,7 +908,6 @@ async fn test_unicode_sync_p2p() {
         id: Set(pk.clone()),
         title: Set(unicode_title.to_string()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -961,7 +945,6 @@ async fn test_peer_joins_after_many_writes() {
             id: Set(format!("late-{i}")),
             title: Set(format!("Task {i}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&peer_a)
         .await
@@ -1036,7 +1019,6 @@ async fn test_schema_registration_order_independence() {
         id: Set("order-task".to_string()),
         title: Set("Order Task".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1045,7 +1027,6 @@ async fn test_schema_registration_order_independence() {
     note::ActiveModel {
         id: Set("order-note".to_string()),
         body: Set("Order Note".into()),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1103,7 +1084,6 @@ async fn test_four_peer_mesh_convergence() {
                 id: Set(format!("mesh4-p{i}-t{j}")),
                 title: Set(format!("Peer {i} Task {j}")),
                 completed: Set(false),
-                ..Default::default()
             }
             .insert(peer)
             .await
@@ -1148,7 +1128,6 @@ async fn test_disconnect_reconnect_cycle() {
         id: Set("cycle-initial".to_string()),
         title: Set("Initial".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -1173,7 +1152,6 @@ async fn test_disconnect_reconnect_cycle() {
         id: Set("cycle-offline1".to_string()),
         title: Set("While A offline 1".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -1213,7 +1191,6 @@ async fn test_disconnect_reconnect_cycle() {
         id: Set("cycle-offline2".to_string()),
         title: Set("While A offline 2".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -1271,7 +1248,6 @@ async fn test_rolling_restart() {
         id: Set("roll-0".to_string()),
         title: Set("Initial".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -1299,7 +1275,6 @@ async fn test_rolling_restart() {
         id: Set("roll-1".to_string()),
         title: Set("While A restarting".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await
@@ -1328,7 +1303,6 @@ async fn test_rolling_restart() {
         id: Set("roll-2".to_string()),
         title: Set("While B restarting".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&peer_c)
     .await
@@ -1398,7 +1372,6 @@ async fn test_slow_peer_catches_up() {
             id: Set(format!("slow-{i}")),
             title: Set(format!("Slow Task {i}")),
             completed: Set(false),
-            ..Default::default()
         }
         .insert(&peer_a)
         .await

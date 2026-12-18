@@ -179,6 +179,8 @@ impl MemoryStore {
     /// Test-only: rewrite a tombstone's deleted_ts to simulate aging
     /// without sleeping. Mirrors the raw-SQL UPDATE used on the native
     /// side of the convergence suite.
+    // Only the convergence suite calls this; `web_core` shares the module.
+    #[allow(dead_code)]
     pub fn age_tombstone(&self, table: &str, pk: &str, new_ts: u64) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(row) =

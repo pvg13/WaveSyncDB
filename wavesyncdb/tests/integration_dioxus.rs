@@ -415,7 +415,6 @@ async fn table_driver_publishes_initial_and_incremental_snapshots() {
         id: Set("d1".into()),
         title: Set("one".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -582,7 +581,6 @@ async fn driver_swap_tracks_new_engine() {
         id: Set("after-swap".into()),
         title: Set("from db2".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db2)
     .await
@@ -638,7 +636,6 @@ async fn row_driver_publishes_initial_and_incremental_snapshots() {
         id: Set("r1".into()),
         title: Set("row".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -691,7 +688,6 @@ async fn table_driver_reverifies_cache_after_a_write_with_no_driver_mounted() {
         id: Set("s1".into()),
         title: Set("first".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -712,7 +708,6 @@ async fn table_driver_reverifies_cache_after_a_write_with_no_driver_mounted() {
         id: Set("s2".into()),
         title: Set("written while unmounted".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -764,7 +759,6 @@ async fn row_driver_reverifies_cache_after_a_write_with_no_driver_mounted() {
         id: Set("r9".into()),
         title: Set("before".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await

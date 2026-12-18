@@ -100,7 +100,6 @@ async fn test_remote_insert_notifies_local_does_not_and_update_is_silent() {
     msg::ActiveModel {
         id: Set("a1".to_string()),
         text: Set("hello from A".to_string()),
-        ..Default::default()
     }
     .insert(&peer_a)
     .await
@@ -133,7 +132,6 @@ async fn test_remote_insert_notifies_local_does_not_and_update_is_silent() {
     msg::ActiveModel {
         id: Set("b1".to_string()),
         text: Set("typed locally".to_string()),
-        ..Default::default()
     }
     .insert(&peer_b)
     .await

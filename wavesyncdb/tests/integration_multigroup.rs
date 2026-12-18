@@ -45,7 +45,6 @@ async fn insert_task(db: &WaveSyncDb, id: &str, title: &str) {
         id: Set(id.to_string()),
         title: Set(title.to_string()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(db)
     .await

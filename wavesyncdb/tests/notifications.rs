@@ -31,7 +31,6 @@ async fn test_notification_on_insert() {
         id: Set(id.clone()),
         title: Set("hello".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -60,7 +59,6 @@ async fn test_notification_on_update() {
         id: Set(id.clone()),
         title: Set("before".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -94,7 +92,6 @@ async fn test_notification_on_delete() {
         id: Set(id.clone()),
         title: Set("to-delete".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -162,7 +159,6 @@ async fn test_notification_changed_columns_insert() {
         id: Set("pk1".to_string()),
         title: Set("hello".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -200,7 +196,6 @@ async fn test_notification_changed_columns_update() {
         id: Set("pk2".to_string()),
         title: Set("before".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -245,7 +240,6 @@ async fn test_notification_changed_columns_none_delete() {
         id: Set("pk3".to_string()),
         title: Set("to-delete".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
@@ -284,7 +278,6 @@ async fn test_multiple_receivers() {
         id: Set("pk-multi".to_string()),
         title: Set("multi".into()),
         completed: Set(false),
-        ..Default::default()
     }
     .insert(&db)
     .await
