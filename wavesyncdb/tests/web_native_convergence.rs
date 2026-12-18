@@ -1094,3 +1094,115 @@ async fn null_vs_value_tie_picks_the_same_winner_on_both_targets() {
         );
     }
 }
+
+// #128: one drain holding a DELETE then a re-INSERT of the same pk ships a
+// `__deleted` tombstone (cl = T) together with the re-inserted cells, which
+// the sender floored at T + 1. A 0.10.0 sender emits exactly this shape.
+// Both engines must apply it as "delete, then recreate": the row survives
+// with the re-inserted values, never a lone delete. A later tombstone in the
+// same changeset (delete → re-insert → delete) must still win.
+//
+// Seeds: 230 (native peer), 189 (web site id). The sender site is a
+// literal: it never joins the network. Recorded in the project's test-seed
+// registry.
+
+fn cell(
+    pk: &str,
+    cid: &str,
+    val: Option<serde_json::Value>,
+    cv: u64,
+    site: NodeId,
+) -> ColumnChange {
+    ColumnChange {
+        table: "tasks".into(),
+        pk: pk.into(),
+        cid: cid.to_string().into(),
+        val,
+        site_id: site,
+        col_version: cv,
+        cl: cv,
+        seq: 0,
+        db_version: 50,
+        deleted_ts: if cid == DELETED_COLUMN {
+            Some(web_common::test_now())
+        } else {
+            None
+        },
+    }
+}
+
+#[tokio::test]
+async fn delete_then_reinsert_in_one_changeset_keeps_row_on_both_128() {
+    common::init_test_tracing();
+    let native = make_peer(&mem_db("conv_128"), &unique_topic("d-i"), 230).await;
+    let mut web = WebPeer::new(189, DeletePolicy::DeleteWins);
+    let sender = NodeId([0xA8; 16]);
+
+    for id in ["r1", "r2"] {
+        task::ActiveModel {
+            id: Set(id.into()),
+            title: Set("orig".into()),
+            completed: Set(false),
+        }
+        .insert(&native)
+        .await
+        .unwrap();
+    }
+    exchange_and_prove(&native, &mut web, "seed").await;
+
+    // Both rows sit at col_version 1. The sender's drain:
+    //   r1: DELETE (tombstone cl 2) → INSERT (cells floored at 3)
+    //   r2: DELETE (cl 2) → INSERT (cells 3) → DELETE (cl 4)
+    let changes = vec![
+        cell("r1", DELETED_COLUMN, None, 2, sender),
+        cell("r1", "id", Some(serde_json::json!("r1")), 3, sender),
+        cell("r1", "title", Some(serde_json::json!("renewed")), 3, sender),
+        cell("r1", "completed", Some(serde_json::json!(1)), 3, sender),
+        cell("r2", DELETED_COLUMN, None, 2, sender),
+        cell("r2", "id", Some(serde_json::json!("r2")), 3, sender),
+        cell("r2", "title", Some(serde_json::json!("brief")), 3, sender),
+        cell("r2", "completed", Some(serde_json::json!(1)), 3, sender),
+        cell("r2", DELETED_COLUMN, None, 4, sender),
+    ];
+    apply_to_native(&native, changes.clone(), sender).await;
+    web.apply(changes, sender).await;
+
+    let r1 = task::Entity::find_by_id("r1")
+        .one(&native)
+        .await
+        .unwrap()
+        .expect("native: r1 must survive the delete + re-insert");
+    assert_eq!(r1.title, "renewed");
+    assert!(r1.completed);
+    assert!(
+        task::Entity::find_by_id("r2")
+            .one(&native)
+            .await
+            .unwrap()
+            .is_none(),
+        "native: the final delete of r2 must win"
+    );
+
+    let ws = web.state().await;
+    let r1_cells: Vec<_> = ws.iter().filter(|c| c.pk.0 == "r1").collect();
+    assert!(
+        r1_cells.iter().all(|c| c.cid.0 != DELETED_COLUMN),
+        "web: r1 must not stay tombstoned: {r1_cells:?}"
+    );
+    assert!(
+        r1_cells
+            .iter()
+            .any(|c| c.cid.0 == "title" && c.val == Some(serde_json::json!("renewed"))),
+        "web: r1 must hold the re-inserted title: {r1_cells:?}"
+    );
+    let r2_cells: Vec<_> = ws.iter().filter(|c| c.pk.0 == "r2").collect();
+    assert_eq!(r2_cells.len(), 1, "web: r2 exposes only its tombstone");
+    assert_eq!(r2_cells[0].cid.0, DELETED_COLUMN);
+    assert_eq!(r2_cells[0].cl, 4);
+
+    assert_eq!(
+        native_digest(&native).await,
+        web.digest().await,
+        "delete+reinsert changeset: native and web digests must be identical"
+    );
+}

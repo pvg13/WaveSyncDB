@@ -1680,8 +1680,23 @@ async fn apply_changeset_chunk<'a>(
         // drives the Insert vs Update classification of the notification below.
         let mut existed = false;
 
-        let delete_change = row_changes.iter().find(|c| c.cid.0 == "__deleted");
+        // A row's changes may carry a tombstone AND cells: one drain that
+        // deleted the pk and re-inserted it (or the reverse) ships both. They
+        // are applied in causal order — the tombstone first, then the cells
+        // adjudicated against it by the ordinary N8 gate in
+        // `apply_remote_column_changes` — exactly as if they had arrived in
+        // two changesets. Cells the sender stamped above the tombstone's
+        // causal length (a re-insert is floored at cl + 1) recreate the row;
+        // cells at or below it stay deleted. Applying the delete INSTEAD of
+        // the cells lost every re-inserted row on receivers (#128).
+        let (delete_change, cell_changes) = conflict::split_row_changes(row_changes);
+        // Whether the row was live before a delete in this same changeset —
+        // a delete + recreate of a live row is reported as an Update.
+        let mut existed_before_delete = false;
         if let Some(change) = delete_change {
+            if !cell_changes.is_empty() {
+                existed_before_delete = row_exists(&txn, table, &meta.primary_key_column, pk).await;
+            }
             match apply_remote_delete(&txn, table, pk, change, &meta, local_db_version).await {
                 Ok(true) => {
                     any_applied = true;
@@ -1698,15 +1713,33 @@ async fn apply_changeset_chunk<'a>(
                     return false;
                 }
             }
-        } else {
-            match apply_remote_column_changes(&txn, table, pk, row_changes, &meta, local_db_version)
-                .await
+        }
+        if !cell_changes.is_empty() {
+            match apply_remote_column_changes(
+                &txn,
+                table,
+                pk,
+                &cell_changes,
+                &meta,
+                local_db_version,
+            )
+            .await
             {
                 Ok((applied, row_existed, pairs)) => {
                     if applied {
                         any_applied = true;
-                        existed = row_existed;
                         changed_pairs = pairs;
+                        if is_delete {
+                            // Deleted then recreated in this one apply: the
+                            // row ends live, so no Delete is reported. A row
+                            // that was live before is an Update (the hooks
+                            // patch it in place with the full re-inserted
+                            // cell set); one that wasn't is an Insert.
+                            is_delete = false;
+                            existed = existed_before_delete;
+                        } else {
+                            existed = row_existed;
+                        }
                     }
                 }
                 Err(e) => {
@@ -2384,6 +2417,162 @@ mod tests {
             delete_policy: crate::messages::DeletePolicy::default(),
         });
         (db, registry)
+    }
+
+    // ── #128: tombstone + cells of one row in ONE changeset ──
+
+    fn task_change(pk: &str, cid: &str, val: Option<serde_json::Value>, cv: u64) -> ColumnChange {
+        ColumnChange {
+            table: "tasks".into(),
+            pk: pk.into(),
+            cid: cid.into(),
+            val,
+            site_id: NodeId([3u8; 16]),
+            col_version: cv,
+            cl: cv,
+            seq: 0,
+            db_version: 0,
+            deleted_ts: None,
+        }
+    }
+
+    async fn apply_collect(
+        db: &sea_orm::DatabaseConnection,
+        registry: &TableRegistry,
+        changes: &[ColumnChange],
+    ) -> Vec<ChangeNotification> {
+        let (tx, mut rx) = broadcast::channel::<ChangeNotification>(16);
+        let committed = apply_remote_changeset(
+            db,
+            &tx,
+            registry,
+            changes,
+            None,
+            crate::messages::ChangeSource::Remote {
+                peer_site: NodeId([3u8; 16]),
+            },
+            None,
+        )
+        .await;
+        assert!(committed);
+        let mut out = Vec::new();
+        while let Ok(n) = rx.try_recv() {
+            out.push(n);
+        }
+        out
+    }
+
+    async fn task_title(db: &sea_orm::DatabaseConnection, pk: &str) -> Option<String> {
+        db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT title FROM tasks WHERE id = $1",
+            [pk.into()],
+        ))
+        .await
+        .unwrap()
+        .map(|r| r.try_get::<String>("", "title").unwrap())
+    }
+
+    /// Seed `pk` as a live row whose cells sit at col_version 1.
+    async fn seed_task(db: &sea_orm::DatabaseConnection, registry: &TableRegistry, pk: &str) {
+        apply_collect(
+            db,
+            registry,
+            &[
+                task_change(pk, "title", Some(serde_json::json!("orig")), 1),
+                task_change(pk, "done", Some(serde_json::json!(0)), 1),
+            ],
+        )
+        .await;
+    }
+
+    /// Cells stamped above the tombstone's causal length in the same
+    /// changeset (a delete + re-insert drain) recreate the row, and the
+    /// notification is an Update — never a lone Delete.
+    #[tokio::test]
+    async fn delete_and_reinsert_in_one_changeset_recreates_row_128() {
+        let (db, registry) = setup_engine_test_db().await;
+        seed_task(&db, &registry, "r1").await;
+
+        let notes = apply_collect(
+            &db,
+            &registry,
+            &[
+                task_change("r1", "__deleted", None, 2),
+                task_change("r1", "id", Some(serde_json::json!("r1")), 3),
+                task_change("r1", "title", Some(serde_json::json!("renewed")), 3),
+                task_change("r1", "done", Some(serde_json::json!(1)), 3),
+            ],
+        )
+        .await;
+
+        assert_eq!(task_title(&db, "r1").await.as_deref(), Some("renewed"));
+        assert_eq!(
+            crate::shadow::get_tombstone_cl(&db, "tasks", "r1")
+                .await
+                .unwrap(),
+            None,
+            "the revived row must not keep the tombstone"
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].kind, WriteKind::Update);
+        assert!(
+            notes[0]
+                .column_values
+                .as_ref()
+                .is_some_and(|cv| cv.iter().any(|(c, v)| c.0 == "title" && v == "renewed"))
+        );
+    }
+
+    /// The same shape for a row this replica never held is an Insert.
+    #[tokio::test]
+    async fn delete_and_reinsert_of_unknown_row_is_an_insert_128() {
+        let (db, registry) = setup_engine_test_db().await;
+        let notes = apply_collect(
+            &db,
+            &registry,
+            &[
+                task_change("r9", "__deleted", None, 2),
+                task_change("r9", "title", Some(serde_json::json!("fresh")), 3),
+                task_change("r9", "done", Some(serde_json::json!(0)), 3),
+            ],
+        )
+        .await;
+        assert_eq!(task_title(&db, "r9").await.as_deref(), Some("fresh"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].kind, WriteKind::Insert);
+    }
+
+    /// Cells at or below the tombstone (insert → delete in one drain, or a
+    /// final delete after a re-insert) stay deleted: the delete is the row's
+    /// last word.
+    #[tokio::test]
+    async fn final_delete_in_one_changeset_beats_earlier_cells_128() {
+        let (db, registry) = setup_engine_test_db().await;
+        seed_task(&db, &registry, "r2").await;
+
+        let notes = apply_collect(
+            &db,
+            &registry,
+            &[
+                task_change("r2", "__deleted", None, 2),
+                task_change("r2", "title", Some(serde_json::json!("brief")), 3),
+                task_change("r2", "done", Some(serde_json::json!(1)), 3),
+                task_change("r2", "__deleted", None, 4),
+            ],
+        )
+        .await;
+
+        assert_eq!(task_title(&db, "r2").await, None);
+        assert_eq!(
+            crate::shadow::get_tombstone_cl(&db, "tasks", "r2")
+                .await
+                .unwrap(),
+            Some(4),
+            "the LAST tombstone of the row is the one stored"
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].kind, WriteKind::Delete);
     }
 
     // ── strip_returning tests ──

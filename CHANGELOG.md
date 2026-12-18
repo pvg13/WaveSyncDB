@@ -4,6 +4,19 @@
 
 ### Fixed
 
+- **A row deleted and re-inserted in one drain no longer disappears on
+  receivers (#128).** When one drain held a DELETE and a re-INSERT of the
+  same primary key (a transaction through `db.inner()`, a multi-statement
+  `execute_unprepared`, another process's writes, the startup backlog),
+  receivers applied the delete instead of the re-inserted cells, although
+  those cells were stamped above the delete's causal length. Receivers (native
+  and browser alike) now apply the tombstone first and then adjudicate the
+  cells against it, exactly as if the two had arrived separately: the row is
+  recreated and reported as an Update (or an Insert if the receiver never held
+  it), never as a lone Delete. Senders also stop shipping a tombstone that
+  the same drain revives, so receivers still on 0.10.0 apply the row
+  correctly too.
+
 - **A field cleared to NULL now syncs through catch-up and reconcile (#119).**
   `get_changes_since` dropped every cell whose value was NULL, not only the
   cells of rows that no longer exist. A peer that missed the live push kept

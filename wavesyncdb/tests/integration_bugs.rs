@@ -3356,3 +3356,156 @@ async fn test_122_rolled_back_push_apply_is_not_acked() {
     })
     .await;
 }
+
+// ===========================================================================
+// #128: a DELETE followed by a re-INSERT of the same pk inside ONE drain
+// (a transaction through `db.inner()`, a multi-statement `execute_unprepared`,
+// an other-process write, the startup backlog) used to reach receivers as a
+// delete-only row: the receiver applied the `__deleted` tombstone INSTEAD of
+// the sibling cells, although the re-insert floored those cells above the
+// tombstone's causal length. The sender kept a live row, receivers deleted
+// it, and the chunk still committed so the version vector moved past it.
+//
+// Seeds 235–236 (live push) and 237–239 (version-vector catch-up; 239 is
+// the out-of-band writer), recorded in the project's test-seed registry.
+// ===========================================================================
+
+/// Delete row `id` and re-insert it with `title`/`completed = 1` inside ONE
+/// transaction on the raw connection, so the capture rows reach a single
+/// drain together. Nothing is drained here.
+async fn delete_and_reinsert_in_one_txn(db: &sea_orm::DatabaseConnection, id: &str, title: &str) {
+    use sea_orm::TransactionTrait;
+    let txn = db.begin().await.unwrap();
+    txn.execute_unprepared(&format!("DELETE FROM tasks WHERE id = '{id}'"))
+        .await
+        .unwrap();
+    txn.execute_unprepared(&format!(
+        "INSERT INTO tasks (id, title, completed) VALUES ('{id}', '{title}', 1)"
+    ))
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+}
+
+async fn task_title(db: &impl ConnectionTrait, id: &str) -> Option<String> {
+    task::Entity::find_by_id(id.to_string())
+        .one(db)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.title)
+}
+
+#[tokio::test]
+async fn test_128_delete_reinsert_in_one_drain_via_live_push() {
+    common::init_test_tracing();
+    let topic = format!("test-128-push-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(30);
+    // No periodic catch-up or RBSR round can run during the test: only the
+    // live push carries the drained changeset.
+    let slow = Duration::from_secs(600);
+
+    let a = make_task_peer_interval(&mem_db("n128_pa"), &topic, 235, slow).await;
+    let b = make_task_peer_interval(&mem_db("n128_pb"), &topic, 236, slow).await;
+
+    task_row("r1").insert(&a).await.unwrap();
+    assert_eventually("B receives r1", timeout, || async {
+        task_title(&b, "r1").await.as_deref() == Some("t-r1")
+    })
+    .await;
+
+    delete_and_reinsert_in_one_txn(a.inner(), "r1", "renewed").await;
+    // The next intercepted write drains the delete + re-insert (and itself)
+    // as one changeset.
+    task_row("drain").insert(&a).await.unwrap();
+    assert_eq!(task_title(&a, "r1").await.as_deref(), Some("renewed"));
+
+    assert_eventually("B applied the drained changeset", timeout, || async {
+        task_title(&b, "drain").await.is_some()
+    })
+    .await;
+    assert_eventually(
+        "B keeps r1 with the re-inserted values",
+        timeout,
+        || async { task_title(&b, "r1").await.as_deref() == Some("renewed") },
+    )
+    .await;
+    let r1 = task::Entity::find_by_id("r1".to_string())
+        .one(&b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r1.completed, "re-inserted `completed` must reach B");
+    assert_eventually("digests match", timeout, || async {
+        compute_group_digest(a.inner(), a.registry()).await
+            == compute_group_digest(b.inner(), b.registry()).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_128_delete_reinsert_in_one_drain_via_version_vector() {
+    common::init_test_tracing();
+    let topic = format!("test-128-vv-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(30);
+    let slow = Duration::from_secs(600);
+
+    let url_a = mem_db("n128_va");
+    let url_b = mem_db("n128_vb");
+    let a = make_task_peer_interval(&url_a, &topic, 237, slow).await;
+    let b = make_task_peer_interval(&url_b, &topic, 238, slow).await;
+
+    task_row("r1").insert(&a).await.unwrap();
+    assert_eventually("B receives r1", timeout, || async {
+        task_title(&b, "r1").await.as_deref() == Some("t-r1")
+    })
+    .await;
+    b.shutdown().await;
+    drop(b);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Out-of-band writer on A's file (isolated topic, off the network, cached
+    // peer addresses cleared — see `clear_memo_out_of_band`): A's engine
+    // never pushes this drain, so only B's on-reconnect version-vector
+    // catch-up can carry it.
+    let raw = sea_orm::Database::connect(&url_a).await.unwrap();
+    raw.execute_unprepared("DELETE FROM _wavesync_peer_addrs")
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+    let writer = WaveSyncDbBuilder::new(&url_a, &format!("isolated-{}", Uuid::new_v4()))
+        .with_node_id(common::make_node_id(239))
+        .with_mdns_enabled(false)
+        .with_sync_interval(Duration::from_secs(600))
+        .build()
+        .await
+        .expect("Failed to create out-of-band writer");
+    writer
+        .schema()
+        .register(task::Entity)
+        .sync()
+        .await
+        .expect("Failed to sync schema");
+    delete_and_reinsert_in_one_txn(writer.inner(), "r1", "renewed").await;
+    task_row("drain").insert(&writer).await.unwrap();
+    writer.shutdown().await;
+    drop(writer);
+    assert_eq!(task_title(&a, "r1").await.as_deref(), Some("renewed"));
+
+    let b = make_task_peer_interval(&url_b, &topic, 238, slow).await;
+    assert_eventually("B catches up the drain", timeout, || async {
+        task_title(&b, "drain").await.is_some()
+    })
+    .await;
+    assert_eventually(
+        "B keeps r1 with the re-inserted values",
+        timeout,
+        || async { task_title(&b, "r1").await.as_deref() == Some("renewed") },
+    )
+    .await;
+    assert_eventually("digests match", timeout, || async {
+        compute_group_digest(a.inner(), a.registry()).await
+            == compute_group_digest(b.inner(), b.registry()).await
+    })
+    .await;
+}

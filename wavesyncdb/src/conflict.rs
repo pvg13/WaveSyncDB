@@ -8,7 +8,7 @@
 //! Delete operations use a `__deleted` sentinel column with a `causal_length`
 //! that must exceed the maximum `col_version` across all columns for the row.
 
-use crate::messages::{DeletePolicy, NodeId};
+use crate::messages::{ColumnChange, DeletePolicy, NodeId};
 
 /// The canonical tiebreak bytes of a cell value — the ONE encoding every
 /// conflict comparison and every reconciliation fingerprint must use, on
@@ -77,6 +77,44 @@ pub fn should_apply_delete(
             matches!(policy, DeletePolicy::DeleteWins)
         }
     }
+}
+
+/// Sentinel column id of a row tombstone.
+pub const DELETED_CID: &str = "__deleted";
+
+/// Split one row's changes into its tombstone (if any) and its cells — the
+/// shared first step of the native and browser apply paths.
+///
+/// The row is resolved in causal order: the tombstone first, then every cell
+/// adjudicated against it (`should_apply_delete(tomb_cl, cell_max, policy)`),
+/// the same result as receiving the delete and the cells in two separate
+/// changesets. A drain that deleted a pk and re-inserted it ships both in one
+/// changeset with the cells floored above the tombstone's `cl`, so those
+/// cells recreate the row; cells at or below the tombstone stay deleted.
+///
+/// If a changeset carries several tombstones for one row (delete → re-insert
+/// → delete in one drain), the one with the highest `cl` is the row's last
+/// delete and the only one that matters: it dominates every earlier
+/// tombstone and is compared against every cell. Ties on `cl` pick by
+/// `(col_version, site_id)` so the choice is deterministic regardless of
+/// changeset order.
+pub fn split_row_changes<'a>(
+    row_changes: &[&'a ColumnChange],
+) -> (Option<&'a ColumnChange>, Vec<&'a ColumnChange>) {
+    let mut tomb: Option<&'a ColumnChange> = None;
+    let mut cells: Vec<&'a ColumnChange> = Vec::with_capacity(row_changes.len());
+    for &c in row_changes {
+        if c.cid.0 == DELETED_CID {
+            if tomb.is_none_or(|t| {
+                (c.cl, c.col_version, c.site_id.0) > (t.cl, t.col_version, t.site_id.0)
+            }) {
+                tomb = Some(c);
+            }
+        } else {
+            cells.push(c);
+        }
+    }
+    (tomb, cells)
 }
 
 #[cfg(test)]
@@ -198,5 +236,51 @@ mod tests {
         // Both at 0 — policy decides
         assert!(should_apply_delete(0, 0, &DeletePolicy::DeleteWins));
         assert!(!should_apply_delete(0, 0, &DeletePolicy::AddWins));
+    }
+
+    // ── split_row_changes (#128) ──
+
+    fn change(cid: &str, cl: u64) -> ColumnChange {
+        ColumnChange {
+            table: "t".into(),
+            pk: "p".into(),
+            cid: cid.to_string().into(),
+            val: None,
+            site_id: SITE_A,
+            col_version: cl,
+            cl,
+            seq: 0,
+            db_version: 0,
+            deleted_ts: None,
+        }
+    }
+
+    #[test]
+    fn split_row_changes_picks_the_last_tombstone_whatever_the_order() {
+        let (t2, a, t4) = (
+            change(DELETED_CID, 2),
+            change("a", 3),
+            change(DELETED_CID, 4),
+        );
+        for order in [vec![&t2, &a, &t4], vec![&t4, &a, &t2]] {
+            let (tomb, cells) = split_row_changes(&order);
+            assert_eq!(tomb.map(|t| t.cl), Some(4));
+            assert_eq!(cells.len(), 1);
+            assert_eq!(cells[0].cid.0, "a");
+        }
+    }
+
+    /// The decision the apply paths run after a winning tombstone: cells
+    /// above its cl recreate the row (delete does NOT dominate them); cells
+    /// at or below it stay deleted — under either policy.
+    #[test]
+    fn cells_above_tombstone_cl_outlive_it() {
+        for policy in [DeletePolicy::DeleteWins, DeletePolicy::AddWins] {
+            assert!(
+                !should_apply_delete(2, 3, &policy),
+                "re-insert at cl+1 wins"
+            );
+            assert!(should_apply_delete(4, 3, &policy), "later delete wins");
+        }
     }
 }

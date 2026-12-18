@@ -377,18 +377,25 @@ pub async fn apply_remote_changeset_core<S: ShadowStore>(
             .into_iter()
             .collect();
 
-        // A row-level delete is resolved against the row as a whole and —
-        // when present — runs INSTEAD of the row's column changes, exactly
-        // like the native apply path (sync_handler.rs:1332-1347): a winning
-        // delete supersedes sibling column changes in the same changeset, a
-        // losing delete leaves the row untouched.
-        if let Some(del) = row_changes.iter().find(|c| c.cid.0 == DELETED_COLUMN) {
+        // A row's tombstone and its cells are applied in causal order —
+        // the tombstone first, then the cells adjudicated against it —
+        // exactly like the native apply path (`conflict::split_row_changes`).
+        // One drain that deleted the pk and re-inserted it ships both, with
+        // the re-inserted cells floored above the tombstone's `cl`: those
+        // cells recreate the row. Applying the delete INSTEAD of the cells
+        // lost every such row (#128).
+        let (del, cells) = conflict::split_row_changes(row_changes);
+        // The local view the cells are adjudicated against: unchanged, or —
+        // after a winning delete — just the new tombstone, since a winning
+        // delete clears every clock entry of the row.
+        let mut local_entries = local_entries;
+        let mut won_delete: Option<(ShadowRow, &ColumnChange)> = None;
+        if let Some(del) = del
             // An incoming tombstone already past the retention cutoff is
             // semantically nonexistent — same skip as native's
             // apply_remote_delete.
-            if !tombstone_live(del.deleted_ts, cutoff) {
-                continue;
-            }
+            && tombstone_live(del.deleted_ts, cutoff)
+        {
             let local_max_cv = local_entries
                 .values()
                 .map(|r| r.col_version)
@@ -397,53 +404,59 @@ pub async fn apply_remote_changeset_core<S: ShadowStore>(
             if conflict::should_apply_delete(del.cl, local_max_cv, &cfg.delete_policy_for(table)) {
                 // Clear every clock entry for the row, then write the
                 // tombstone — mirrors native delete_clock_entries +
-                // insert_tombstone (shadow.rs:613-673).
+                // insert_tombstone.
                 batch.row_deletes.push((table.clone(), pk.clone()));
-                batch.shadow_puts.push((
-                    table.clone(),
-                    pk.clone(),
-                    DELETED_COLUMN.to_string(),
-                    ShadowRow {
-                        val: None,
-                        site_id: del.site_id.0,
-                        col_version: del.col_version,
-                        cl: del.cl,
-                        seq: 0,
-                        db_version: next_db_version,
-                        // The DELETER's stamp, stored verbatim so this
-                        // replica ages the tombstone from the same instant
-                        // as everyone else.
-                        deleted_ts: Some(del.deleted_ts.unwrap_or(now_secs)),
-                    },
-                ));
-                applied.push((*del).clone());
+                let tomb = ShadowRow {
+                    val: None,
+                    site_id: del.site_id.0,
+                    col_version: del.col_version,
+                    cl: del.cl,
+                    seq: 0,
+                    db_version: next_db_version,
+                    // The DELETER's stamp, stored verbatim so this
+                    // replica ages the tombstone from the same instant
+                    // as everyone else.
+                    deleted_ts: Some(del.deleted_ts.unwrap_or(now_secs)),
+                };
+                local_entries = HashMap::from([(DELETED_COLUMN.to_string(), tomb.clone())]);
+                won_delete = Some((tomb, del));
             }
+        }
+        // Store (and surface) a delete won here only if the row ends
+        // deleted: a delete recreated by this changeset's own cells is
+        // reported as the cell changes alone, never as a lone delete.
+        if cells.is_empty() {
+            keep_won_delete(&mut batch, &mut applied, table, pk, won_delete);
             continue;
         }
 
-        // N8: if this replica deleted the row, adjudicate the incoming column
-        // edits against the local tombstone before applying them — mirrors native
-        // apply_remote_column_changes. A delete that still dominates skips the row
-        // (no resurrection); a delete that provably lost is cleared so the pair
-        // reconverges. The web store keeps values, so a cleared tombstone makes
-        // the surviving cells visible again with no residue drop needed.
+        // N8: if this replica holds a tombstone for the row (its own, or the
+        // one just won above), adjudicate the incoming column edits against
+        // it before applying them — mirrors native
+        // apply_remote_column_changes. A delete that still dominates skips
+        // the cells (no resurrection); a delete that provably lost is
+        // cleared so the pair reconverges. The web store keeps values, so a
+        // cleared tombstone makes the surviving cells visible again with no
+        // residue drop needed.
         if let Some(tomb) = local_entries
             .get(DELETED_COLUMN)
             .filter(|t| tombstone_live(t.deleted_ts, cutoff))
         {
-            let incoming_max = row_changes
-                .iter()
-                .filter(|c| c.cid.0 != DELETED_COLUMN)
-                .map(|c| c.col_version)
-                .max()
-                .unwrap_or(0);
+            let incoming_max = cells.iter().map(|c| c.col_version).max().unwrap_or(0);
             if conflict::should_apply_delete(tomb.cl, incoming_max, &cfg.delete_policy_for(table)) {
+                keep_won_delete(&mut batch, &mut applied, table, pk, won_delete);
                 continue;
             }
-            batch.tombstone_clears.push((table.clone(), pk.clone()));
+            // The tombstone lost. One won in this same changeset was never
+            // written (the row's entries are already cleared by
+            // `row_deletes`); a pre-existing one is cleared.
+            if won_delete.is_none() {
+                batch.tombstone_clears.push((table.clone(), pk.clone()));
+            }
+            local_entries.remove(DELETED_COLUMN);
         }
 
-        for change in row_changes {
+        for change in cells {
             // Canonical tiebreak bytes on BOTH sides (#126): a NULL compares
             // as `null` whether it arrived as `None` over the wire or is held
             // locally as `Some(Null)` — the same bytes native compares.
@@ -490,6 +503,26 @@ pub async fn apply_remote_changeset_core<S: ShadowStore>(
     // Single atomic commit — fail-closed on error.
     store.apply_batch(batch).await?;
     Ok(applied)
+}
+
+/// Store — and surface as applied — a tombstone that won in this changeset
+/// and was not superseded by the same changeset's cells (#128).
+fn keep_won_delete(
+    batch: &mut WriteBatch,
+    applied: &mut Vec<ColumnChange>,
+    table: &str,
+    pk: &str,
+    won: Option<(ShadowRow, &ColumnChange)>,
+) {
+    if let Some((tomb, del)) = won {
+        batch.shadow_puts.push((
+            table.to_string(),
+            pk.to_string(),
+            DELETED_COLUMN.to_string(),
+            tomb,
+        ));
+        applied.push(del.clone());
+    }
 }
 
 /// Record a local insert/update batch with native-parity clock semantics.

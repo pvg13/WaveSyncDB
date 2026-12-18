@@ -460,6 +460,39 @@ fn cols_in_meta_order(
         .collect()
 }
 
+/// Drop every row tombstone that a later change of the SAME drain revives.
+///
+/// A drain that deletes a pk and re-inserts it records a tombstone (cl = T)
+/// and then cells floored at T + 1, clearing the tombstone again — the
+/// sender's committed shadow holds no tombstone, and catch-up responses
+/// never carry one. Shipping it on the live push anyway gave receivers a
+/// changeset with both, which pre-#128 receivers applied as a lone delete.
+/// Without it, every receiver applies the re-inserted cells exactly as the
+/// catch-up path would: they outrank every clock the delete could have
+/// beaten, so the result is the same as delete-then-recreate.
+///
+/// Only tombstones FOLLOWED by a cell of the same row are dropped: a final
+/// delete (insert → delete, or delete → insert → delete) is kept, and it
+/// outranks the earlier cells on every receiver.
+pub(crate) fn drop_revived_tombstones(changes: &mut Vec<crate::messages::ColumnChange>) {
+    let mut revived = vec![false; changes.len()];
+    let mut seen_cell: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    for (i, c) in changes.iter().enumerate().rev() {
+        let key = (c.table.0.as_str(), c.pk.0.as_str());
+        if c.cid.0 == crate::conflict::DELETED_CID {
+            revived[i] = seen_cell.contains(&key);
+        } else {
+            seen_cell.insert(key);
+        }
+    }
+    let mut i = 0;
+    changes.retain(|_| {
+        let keep = !revived[i];
+        i += 1;
+        keep
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +525,58 @@ mod tests {
         ensure_capture_tables(&db).await.unwrap();
         ensure_triggers(&db, &tasks_meta()).await.unwrap();
         db
+    }
+
+    fn cc(pk: &str, cid: &str, cv: u64) -> crate::messages::ColumnChange {
+        crate::messages::ColumnChange {
+            table: "tasks".into(),
+            pk: pk.into(),
+            cid: cid.to_string().into(),
+            val: None,
+            site_id: crate::messages::NodeId([1u8; 16]),
+            col_version: cv,
+            cl: cv,
+            seq: 0,
+            db_version: 1,
+            deleted_ts: None,
+        }
+    }
+
+    /// #128: a tombstone revived later in the same drain is not shipped; a
+    /// final delete is.
+    #[test]
+    fn drop_revived_tombstones_keeps_only_final_deletes() {
+        let mut changes = vec![
+            // r1: delete → re-insert (ends live)
+            cc("r1", "__deleted", 2),
+            cc("r1", "title", 3),
+            // r2: insert → delete (ends deleted)
+            cc("r2", "title", 1),
+            cc("r2", "__deleted", 2),
+            // r3: delete → re-insert → delete (ends deleted)
+            cc("r3", "__deleted", 2),
+            cc("r3", "title", 3),
+            cc("r3", "__deleted", 4),
+            // r4: plain delete
+            cc("r4", "__deleted", 5),
+        ];
+        drop_revived_tombstones(&mut changes);
+        let got: Vec<(String, String, u64)> = changes
+            .iter()
+            .map(|c| (c.pk.0.clone(), c.cid.0.clone(), c.cl))
+            .collect();
+        let want: Vec<(String, String, u64)> = [
+            ("r1", "title", 3),
+            ("r2", "title", 1),
+            ("r2", "__deleted", 2),
+            ("r3", "title", 3),
+            ("r3", "__deleted", 4),
+            ("r4", "__deleted", 5),
+        ]
+        .iter()
+        .map(|(p, c, v)| (p.to_string(), c.to_string(), *v))
+        .collect();
+        assert_eq!(got, want);
     }
 
     fn tasks_meta() -> TableMeta {

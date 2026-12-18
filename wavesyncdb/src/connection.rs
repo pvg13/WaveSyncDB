@@ -1438,6 +1438,10 @@ impl WaveSyncDb {
             });
         }
 
+        // A pk deleted and re-inserted within this drain ends live with no
+        // tombstone in the shadow; don't ship the intermediate tombstone
+        // either (#128).
+        crate::capture::drop_revived_tombstones(&mut changes);
         tracing::Span::current().record("n_changes", changes.len());
         let changeset = SyncChangeset {
             site_id,
