@@ -64,9 +64,9 @@ async fn read_length_prefixed_le<T: AsyncRead + Unpin>(io: &mut T) -> io::Result
         ));
     }
 
-    let mut buf = vec![0u8; len];
-    io.read_exact(&mut buf).await?;
-    Ok(buf)
+    // Grow with the bytes that arrive; never trust the prefix for an
+    // up-front allocation (#129).
+    crate::wire::read_frame_payload(io, len).await
 }
 
 /// Write a 4-byte little-endian length prefix followed by the payload.
@@ -173,10 +173,13 @@ impl request_response::Codec for AuthResultCodec {
         // Read and discard the empty frame
         let mut len_buf = [0u8; 4];
         io.read_exact(&mut len_buf).await?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len > 0 {
-            let mut buf = vec![0u8; len];
-            io.read_exact(&mut buf).await?;
+        let len = u32::from_le_bytes(len_buf);
+        // Discard without allocating `len` bytes: the prefix is
+        // unauthenticated and, unlike the other frames, uncapped (#129).
+        let skipped =
+            futures::io::copy((&mut *io).take(u64::from(len)), &mut futures::io::sink()).await?;
+        if skipped != u64::from(len) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         Ok(())
     }

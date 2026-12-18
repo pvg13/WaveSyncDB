@@ -155,9 +155,9 @@ async fn read_length_prefixed<T: AsyncRead + Unpin>(io: &mut T) -> io::Result<Ve
         ));
     }
 
-    let mut buf = vec![0u8; len];
-    io.read_exact(&mut buf).await?;
-    Ok(buf)
+    // Grow with the bytes that arrive; never trust the prefix for an
+    // up-front allocation (#129).
+    super::read_frame_payload(io, len).await
 }
 
 /// Write a 4-byte big-endian length prefix followed by the payload.

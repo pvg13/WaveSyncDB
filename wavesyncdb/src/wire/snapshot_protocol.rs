@@ -117,9 +117,9 @@ async fn read_length_prefixed<T: AsyncRead + Unpin>(io: &mut T) -> io::Result<Ve
         ));
     }
 
-    let mut buf = vec![0u8; len];
-    io.read_exact(&mut buf).await?;
-    Ok(buf)
+    // Grow with the bytes that arrive; never trust the prefix for an
+    // up-front allocation (#129).
+    super::read_frame_payload(io, len).await
 }
 
 /// Write a 4-byte big-endian length prefix followed by the payload.
@@ -175,6 +175,20 @@ mod tests {
         let result = read_length_prefixed(&mut reader).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// #129: a prefix that announces the maximum frame but delivers only a
+    /// few bytes fails as a short read (the incremental reader never
+    /// reserves the announced 64 MiB; see `wire::tests`).
+    #[tokio::test]
+    async fn test_length_prefixed_short_payload_is_eof() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(64u32 * 1024 * 1024).to_be_bytes());
+        buf.extend_from_slice(&[0u8; 16]);
+        let err = read_length_prefixed(&mut Cursor::new(buf))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[tokio::test]

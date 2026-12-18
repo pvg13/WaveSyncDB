@@ -154,9 +154,41 @@ async fn read_length_prefixed<T: AsyncRead + Unpin>(io: &mut T) -> io::Result<Ve
         ));
     }
 
-    let mut buf = vec![0u8; len];
-    io.read_exact(&mut buf).await?;
+    // Grow with the bytes that arrive; never trust the prefix for an
+    // up-front allocation (#129).
+    read_frame_payload(io, len).await
+}
+
+/// Initial buffer for a length-prefixed payload; larger frames grow it as
+/// their bytes arrive.
+const INITIAL_FRAME_CAPACITY: usize = 8 * 1024;
+
+/// Read exactly `len` payload bytes after a length prefix (#129). Lockstep
+/// copy of `wavesyncdb/src/wire/mod.rs::read_frame_payload`: memory grows
+/// only with bytes that actually arrive, so an unauthenticated prefix can't
+/// make the relay reserve the maximum frame size per stream. The caller
+/// still enforces its maximum on `len`; a short stream fails with
+/// `UnexpectedEof`, as `read_exact` did.
+pub(crate) async fn read_frame_payload<T: AsyncRead + Unpin>(
+    io: &mut T,
+    len: usize,
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    read_frame_payload_into(io, len, &mut buf).await?;
     Ok(buf)
+}
+
+async fn read_frame_payload_into<T: AsyncRead + Unpin>(
+    io: &mut T,
+    len: usize,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    buf.reserve(len.min(INITIAL_FRAME_CAPACITY));
+    (&mut *io).take(len as u64).read_to_end(buf).await?;
+    if buf.len() != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 /// Write a 4-byte big-endian length prefix followed by the payload.
@@ -166,4 +198,45 @@ async fn write_length_prefixed<T: AsyncWrite + Unpin>(io: &mut T, data: &[u8]) -
     io.write_all(data).await?;
     io.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::io::Cursor;
+
+    /// A prefix announcing a max-size frame followed by only a few bytes
+    /// must fail with `UnexpectedEof` without reserving the announced size.
+    #[tokio::test]
+    async fn short_frame_does_not_allocate_declared_length() {
+        let mut stream = (1024u32 * 1024).to_be_bytes().to_vec();
+        stream.extend_from_slice(&[7u8; 16]);
+        let err = read_length_prefixed(&mut Cursor::new(stream))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut buf = Vec::new();
+        let err = read_frame_payload_into(&mut Cursor::new(vec![7u8; 16]), 16 << 20, &mut buf)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(buf.len(), 16);
+        assert!(
+            buf.capacity() <= 64 * 1024,
+            "reserved {} bytes for a frame that delivered 16",
+            buf.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn length_prefixed_roundtrip() {
+        let payload: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        let mut out = Cursor::new(Vec::new());
+        write_length_prefixed(&mut out, &payload).await.unwrap();
+        let got = read_length_prefixed(&mut Cursor::new(out.into_inner()))
+            .await
+            .unwrap();
+        assert_eq!(got, payload);
+    }
 }

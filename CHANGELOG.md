@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- **A peer can no longer make us reserve a whole frame's worth of memory
+  by sending only a length prefix (#129).** The sync, push, mailbox and
+  auth codecs (and the relay's copies) allocated the size announced by the
+  unauthenticated 4-byte prefix before any payload arrived: up to 64 MiB per
+  stream for sync frames. Frames are now read incrementally, so memory grows
+  only with bytes that actually arrive. Same framing and limits; no wire
+  change.
+
 - **Honest peers are no longer rejected for some REAL (float) values
   (#121).** A receiver checks a message's HMAC by re-serializing the message
   it parsed. serde_json's default float parser can land one ULP off (e.g.
