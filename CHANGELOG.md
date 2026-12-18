@@ -1,8 +1,55 @@
 # Changelog
 
-## Unreleased
+## v0.10.0 — 18/12/2026
+
+Crate versions: `wavesyncdb` 0.10.0, `wavesyncdb_derive` 0.3.1 (unchanged),
+`wavesync_relay` 0.4.0 (unchanged).
+
+Security and data-loss release. No wire-protocol, key/topic-derivation or
+on-disk-format change: 0.9.x and 0.10.x peers sync with each other, and
+relay 0.4.0 serves both.
+
+### Breaking
+- **iOS Dioxus apps must enable the new `dioxus-ios-lifecycle` feature (#113).**
+  The UIKit lifecycle observers (and the `objc2` / `objc2-foundation` /
+  `objc2-ui-kit` / `block2` deps) moved out of `dioxus` into this additive
+  feature, because UIKit's `UIApplication` symbols are illegal in app
+  extensions and a Notification Service Extension built with `-force_load`
+  pulled them in. Without the feature, iOS builds compile a warn-noop
+  listener: `use_auto_lifecycle` and auto-resume (the #111/#112 fast-recovery
+  path) silently stop firing. Enable it on the **app** target only, never in
+  an extension's dependency tree.
+
+### Security
+- **The managed-relay auth handshake is answered only for the configured
+  relay (#118).** `AuthChallenge` was answered for *any* connected peer with
+  the managed-relay API key plus a signature over the requester's nonce, so a
+  LAN peer (mDNS), a bootstrap peer or anyone dialing in through a circuit
+  could harvest the key. `AuthResult` was likewise accepted from any peer, so
+  a forged rejection could make the engine emit `EngineFailed`. Both handlers
+  now require the peer to be the trailing `/p2p/<id>` of the active
+  `relay_server` (authenticated by Noise) and drop everything else without a
+  response. A relay address with no pinned peer id matches nobody.
+- **Dependency advisories.** `Cargo.lock` bumps `quinn-proto` 0.11.19
+  (RUSTSEC-2026-0185, remote memory exhaustion via out-of-order stream
+  reassembly), `rustls-webpki` 0.103.17 (RUSTSEC-2026-0098/0099/0104) and
+  `crossbeam-epoch` 0.9.21 (RUSTSEC-2026-0204). This affects the relay
+  binary and anything built from this workspace; downstream apps should run
+  `cargo update -p quinn-proto -p rustls-webpki` themselves. The
+  `hickory-proto` advisories need a libp2p upgrade (#116).
 
 ### Fixed
+- **A column dropped as unregistered is quarantined and replayed instead of
+  lost forever (#117).** During a staged rollout, a `ColumnChange` for a
+  column the receiver had not registered yet was dropped after the chunk's
+  `db_version` had already advanced, so the sender never re-derived it, even
+  after the receiver upgraded. The cell now goes into
+  `_wavesync_deferred_changes` inside the same transaction that advances
+  `db_version`, and is replayed through the normal remote-apply path when
+  `register_table` / `SchemaBuilder::sync()` makes the column known. A local
+  edit with a higher clock still wins. **Deploy order:** ship this release to
+  every peer *before* any app release that adds a column, because the
+  quarantine runs on the receiver.
 - **`use_synced_table` / `use_synced_row` could serve a stale snapshot indefinitely after a
   write (#115).** The process-wide table cache the hooks paint from is written only by a *live*
   driver, so a write that landed while no driver for that table was mounted — the common "editor
@@ -17,6 +64,40 @@
   correctness. A failed initial query falls back to the hint rather than blanking a populated
   list. The browser hook (`use_synced_table_client`) had the identical shape over IndexedDB and
   got the same treatment.
+- **Fast resume after Doze / long suspension (#111).** Resume now uses the
+  suspension-gap detector to force a full reconnect after a frozen process,
+  and a resume after 60s or more in the background sends `NetworkTransition`
+  instead of `Resume`. Measured held-Doze recovery on a Pixel 10 Pro went
+  from about 22s to 2.9s.
+- **Android detects default-network changes while foregrounded (#112).** A
+  WiFi→cellular switch with no lifecycle edge used to wait on the dead-socket
+  path (about 36s). The lifecycle poller now watches the default network
+  handle and sends `NetworkTransition` behind a 3s flap guard (2.9s measured).
+- **Inbound relay-circuit connections are classified as relayed.** They were
+  classified as direct, so the relay-cost meters undercounted, circuit
+  redials were suppressed, and demotion could close a peer's only working
+  circuit.
+
+### Added
+- **`WaveSyncDbBuilder::with_mailbox_append_after(Duration)` (#107).** An
+  opt-in ack-threshold dial for the relay mailbox: the fast-path append is
+  deferred for the window and skipped when every peer has acked, so
+  steady-state LAN/direct groups stop appending every write to the relay.
+  Default off (unchanged behaviour). New counter `mailbox_appends_skipped`.
+- **Per-peer delivery-backlog diagnostics (#88).** `PeerInfo` gains
+  `unacked_pushes` and `oldest_unacked_push_age_ms`; diagnostics gain
+  `catchup_rounds` and `catchup_responses_applied`. All serde-default
+  additive.
+- **iOS NSE fallback text (#92).** When composition yields no content, the
+  Notification Service Extension template reads the app-written
+  `.wavesync_notification_fallback.json` (matched to the user's locale)
+  before falling back to the APNs placeholder. Not yet verified on a device.
+- **`WAVESYNC_M1_DIAG=1`** makes the engine log a connectivity
+  classification line about every 30s, for field diagnostics.
+
+## v0.9.0 — 20/07/2026
+
+### Fixed
 - **Capture trigger stale-scan could drop a sibling table's triggers, silently stopping its
   sync (#96).** `ensure_triggers`'s cleanup pass matched existing triggers with a `LIKE
   '_wavesync_tr_{table}_%'` prefix scan, which also matches a different table whose name starts

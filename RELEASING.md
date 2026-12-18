@@ -112,13 +112,20 @@ Client ↔ relay:
 |---|---|---|
 | **lib 0.8.x** | full (no mailbox anywhere) | full (mailbox unused by client) |
 | **lib 0.9.x** | **degraded**: mailbox unsupported ⇒ reconcile-only both-offline delivery | full |
+| **lib 0.10.x** | **degraded**: mailbox unsupported ⇒ reconcile-only both-offline delivery | full |
 
 Client ↔ client: **0.8.x and 0.9.x peers never pair** (snapshot protocol +
 KDF/topic both changed). All peers of a group must be on the same minor.
+**0.9.x and 0.10.x peers pair and sync**: 0.10.0 moved no wire,
+derivation or on-disk axis (its MINOR is for the `dioxus-ios-lifecycle`
+feature split). Upgrade every peer before shipping an app release that adds
+a column, though: the #117 unregistered-column quarantine runs on the
+receiver, so a 0.9.x receiver still loses those cells.
 
 ## 5. History
 
 | Version | Date | One-liner |
 |---|---|---|
+| v0.10.0 | 2026-12-18 | security + data-loss: relay-auth key leak (#118), unregistered-column quarantine (#117), dioxus-ios-lifecycle split |
 | v0.9.0 | 2026-07-20 | trigger capture, Argon2id keys, protocol 4.0.0, relay mailbox, web multi-group, iOS push round |
 | v0.8.0 | 2026-07-03 | consolidation release: July hardening wave |
