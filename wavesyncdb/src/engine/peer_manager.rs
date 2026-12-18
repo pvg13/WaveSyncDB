@@ -8,9 +8,11 @@ impl EngineRunner {
         // (apply_remote_changeset) have incremented it since we last checked.
         // Refresh each group's local_db_version from its cache.
         for g in self.groups.values_mut() {
+            // Never lower it: the advertised version only moves forward.
             g.local_db_version = g
                 .db_version_cache
-                .load(std::sync::atomic::Ordering::Acquire);
+                .load(std::sync::atomic::Ordering::Acquire)
+                .max(g.local_db_version);
         }
 
         let peer_ids: Vec<libp2p::PeerId> = self

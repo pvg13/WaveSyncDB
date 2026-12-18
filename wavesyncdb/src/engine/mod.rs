@@ -1842,7 +1842,8 @@ impl EngineRunner {
                 if let Some(g) = self.groups.get_mut(&effective_topic) {
                     g.local_db_version = g
                         .db_version_cache
-                        .load(std::sync::atomic::Ordering::Acquire);
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .max(g.local_db_version);
                 }
                 self.initiate_sync_for_peer(peer_id, &effective_topic);
             }

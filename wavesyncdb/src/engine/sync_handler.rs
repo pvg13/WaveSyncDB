@@ -201,8 +201,17 @@ impl EngineRunner {
 
                             // Update the group's local db_version (Lamport).
                             let lamport_bump = my_db_version > group_local_db_version;
+                            // Raise the shared cache in the same step, not only
+                            // once the spawned persistence task lands: the cache
+                            // is the floor every local-write and remote-apply
+                            // allocation starts from, and `local_db_version` is
+                            // advertised to peers from here on. Stamping a write
+                            // at or below an advertised version hides it from
+                            // their `> recorded` catch-up requests (#120).
                             if lamport_bump && let Some(g) = self.groups.get_mut(&effective) {
                                 g.local_db_version = my_db_version;
+                                g.db_version_cache
+                                    .fetch_max(my_db_version, std::sync::atomic::Ordering::Release);
                             }
 
                             if changes.is_empty() {
@@ -221,7 +230,9 @@ impl EngineRunner {
                                 let peer_str = peer.to_string();
                                 tokio::spawn(async move {
                                     if lamport_bump
-                                        && shadow::set_db_version(&db, my_db_version).await.is_ok()
+                                        && shadow::raise_db_version(&db, my_db_version)
+                                            .await
+                                            .is_ok()
                                     {
                                         cache.fetch_max(
                                             my_db_version,
@@ -262,7 +273,9 @@ impl EngineRunner {
                                     let db = db.clone();
                                     let cache = cache.clone();
                                     tokio::spawn(async move {
-                                        if shadow::set_db_version(&db, my_db_version).await.is_ok()
+                                        if shadow::raise_db_version(&db, my_db_version)
+                                            .await
+                                            .is_ok()
                                         {
                                             cache.fetch_max(
                                                 my_db_version,
@@ -1634,7 +1647,12 @@ async fn apply_changeset_chunk<'a>(
         return false;
     }
 
-    let local_db_version = match shadow::increment_db_version(&txn).await {
+    // Floor at the in-memory cache too: a Lamport bump may already have been
+    // advertised (and cached) before its persistence task wrote `_wavesync_meta`.
+    let floor = db_version_cache
+        .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        .unwrap_or(0);
+    let local_db_version = match shadow::next_db_version(&txn, floor).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!("Failed to increment db_version: {e}");

@@ -214,18 +214,49 @@ pub async fn max_db_version_across_shadow_tables(db: &impl ConnectionTrait) -> R
 /// Atomically read, increment, and persist the `db_version` counter.
 /// Returns the new version.
 pub async fn increment_db_version(db: &impl ConnectionTrait) -> Result<u64, DbErr> {
-    let current = get_db_version(db).await?;
+    next_db_version(db, 0).await
+}
+
+/// Allocate the next `db_version`: one above the largest of `floor` and the
+/// persisted counter (`MAX(meta, MAX shadow db_version)`), persisted before
+/// returning. Call it inside the write transaction that stamps rows with the
+/// result, so the allocation commits (or rolls back) together with them.
+///
+/// `floor` carries versions this node holds only in memory — the shared
+/// version cache, which a version-vector Lamport bump raises before its
+/// persistence task lands. Every path that stamps rows (local drain, remote
+/// apply) must allocate here: a version at or below one already advertised
+/// to peers is invisible to their `> recorded` catch-up requests (#120).
+pub async fn next_db_version(db: &impl ConnectionTrait, floor: u64) -> Result<u64, DbErr> {
+    let current = get_db_version(db).await?.max(floor);
     let new_version = current + 1;
-    let bytes = new_version.to_le_bytes().to_vec();
-
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "INSERT OR REPLACE INTO _wavesync_meta (key, value) VALUES ($1, $2)",
-        ["db_version".into(), bytes.into()],
-    ))
-    .await?;
-
+    set_db_version(db, new_version).await?;
     Ok(new_version)
+}
+
+/// Persist a Lamport bump: raise the stored `db_version` to `version` if it is
+/// below it, never lower it. A bump's persistence task can land after a local
+/// drain or remote apply has already allocated past `version`; a plain
+/// overwrite would then move the persisted counter backwards, and a restart
+/// would re-allocate versions peers have already been told about (#120).
+/// Read-compare-write runs in one IMMEDIATE transaction so a concurrent
+/// allocation cannot slip between the read and the write.
+pub async fn raise_db_version(db: &sea_orm::DatabaseConnection, version: u64) -> Result<(), DbErr> {
+    let txn = begin_write_txn(db).await?;
+    let current = match get_db_version_from_meta(&txn).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    if version > current
+        && let Err(e) = set_db_version(&txn, version).await
+    {
+        let _ = txn.rollback().await;
+        return Err(e);
+    }
+    txn.commit().await
 }
 
 /// Set the `db_version` to a specific value (used when applying remote changes with Lamport semantics).
@@ -1179,6 +1210,28 @@ mod tests {
         let db = setup_db().await;
         set_db_version(&db, 42).await.unwrap();
         assert_eq!(get_db_version(&db).await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn test_next_db_version_respects_floor_and_persisted() {
+        let db = setup_db().await;
+        // In-memory floor above the persisted value wins.
+        assert_eq!(next_db_version(&db, 500).await.unwrap(), 501);
+        assert_eq!(get_db_version(&db).await.unwrap(), 501);
+        // Persisted value above a stale floor wins.
+        assert_eq!(next_db_version(&db, 3).await.unwrap(), 502);
+    }
+
+    #[tokio::test]
+    async fn test_raise_db_version_never_lowers() {
+        let db = setup_db().await;
+        raise_db_version(&db, 100).await.unwrap();
+        assert_eq!(get_db_version(&db).await.unwrap(), 100);
+        // A late Lamport persist below the current counter is a no-op.
+        raise_db_version(&db, 40).await.unwrap();
+        assert_eq!(get_db_version(&db).await.unwrap(), 100);
+        raise_db_version(&db, 150).await.unwrap();
+        assert_eq!(get_db_version(&db).await.unwrap(), 150);
     }
 
     #[tokio::test]

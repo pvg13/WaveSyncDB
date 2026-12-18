@@ -1164,8 +1164,8 @@ impl WaveSyncDb {
     /// Returns `Err` when the bookkeeping cannot be committed. The capture
     /// rows stay in place on failure — the change is retried on the next
     /// drain (or the startup drain) instead of being lost. The in-memory
-    /// db_version rolls back on every failure path so it stays in sync with
-    /// persisted state.
+    /// db_version and the shared cache advance only after the commit, so a
+    /// failed drain leaves them untouched.
     #[tracing::instrument(
         level = "debug",
         skip_all,
@@ -1198,37 +1198,44 @@ impl WaveSyncDb {
         let site_id = self.inner.site_id;
         let inner = &self.inner.inner;
 
-        // One drain = one db_version increment shared by every logical op in
-        // it — normally one statement's rows, occasionally a backlog (startup
-        // recovery, writes from a separate process sharing the DB file).
-        // Receivers apply the changeset as a single batch either way.
-        *ver += 1;
-        let new_db_version = *ver;
-        tracing::Span::current().record("db_version", new_db_version);
-        self.inner
-            .db_version_cache
-            .store(new_db_version, Ordering::Release);
-
-        // Open the bookkeeping transaction. Roll back the in-memory counter
-        // if we can't even start a tx — keeps it in sync with the persisted
-        // state.
         // IMMEDIATE, not deferred: this transaction reads shadow state before
         // writing it, and under WAL a deferred read→write upgrade fails with
         // an instant SQLITE_BUSY whenever another connection committed in
         // between (see `shadow::begin_write_txn`).
-        let txn = match crate::shadow::begin_write_txn(inner).await {
-            Ok(t) => t,
+        let txn = crate::shadow::begin_write_txn(inner).await?;
+
+        // One drain = one db_version increment shared by every logical op in
+        // it — normally one statement's rows, occasionally a backlog (startup
+        // recovery, writes from a separate process sharing the DB file).
+        // Receivers apply the changeset as a single batch either way.
+        //
+        // The version is allocated from EVERY source that can hold this node's
+        // latest db_version, not from this handle's counter alone (#120):
+        // - `*ver`: this handle's previous drain;
+        // - the shared cache: raised by version-vector Lamport bumps (before
+        //   their persistence lands) and by remote applies;
+        // - `MAX(meta, MAX shadow db_version)`, read inside this IMMEDIATE
+        //   transaction: covers remote applies and drains committed through
+        //   other handles or processes sharing the file.
+        // Peers record the highest version we advertised and ask only for
+        // changes above it; a write stamped at or below that is invisible to
+        // their catch-up. The allocation is persisted to `_wavesync_meta` in
+        // this same transaction, so it commits or rolls back with the rows
+        // it stamps.
+        let floor = (*ver).max(self.inner.db_version_cache.load(Ordering::Acquire));
+        let new_db_version = match crate::shadow::next_db_version(&txn, floor).await {
+            Ok(v) => v,
             Err(e) => {
-                *ver -= 1;
-                self.inner.db_version_cache.store(*ver, Ordering::Release);
+                let _ = txn.rollback().await;
                 return Err(e);
             }
         };
+        tracing::Span::current().record("db_version", new_db_version);
 
-        // No `_wavesync_meta.db_version` write here — the shadow upsert(s)
-        // below land with the new db_version in the same tx, and
-        // `shadow::get_db_version` recovers via `MAX(meta, MAX_shadow)` on
-        // engine startup.
+        // `*ver` and the cache are only advanced once the transaction has
+        // committed (below), so no failure path needs to restore them: an
+        // aborted drain leaves both exactly as it found them, and a version
+        // is never advertised before the rows it stamps are durable.
 
         let mut changes = Vec::new();
 
@@ -1245,8 +1252,6 @@ impl WaveSyncDb {
                                 // than publish a delete the local shadow can't
                                 // back.
                                 tracing::error!("Failed to read clock entries for delete: {e}");
-                                *ver -= 1;
-                                self.inner.db_version_cache.store(*ver, Ordering::Release);
                                 let _ = txn.rollback().await;
                                 return Err(e);
                             }
@@ -1270,8 +1275,6 @@ impl WaveSyncDb {
                     .await
                     {
                         tracing::error!("Failed to insert tombstone: {e}");
-                        *ver -= 1;
-                        self.inner.db_version_cache.store(*ver, Ordering::Release);
                         let _ = txn.rollback().await;
                         return Err(e);
                     }
@@ -1302,8 +1305,6 @@ impl WaveSyncDb {
                         Ok(None) => 0,
                         Err(e) => {
                             tracing::error!("Failed to read tombstone for resurrection floor: {e}");
-                            *ver -= 1;
-                            self.inner.db_version_cache.store(*ver, Ordering::Release);
                             let _ = txn.rollback().await;
                             return Err(e);
                         }
@@ -1317,8 +1318,6 @@ impl WaveSyncDb {
                         // delete win over this resurrection on a peer. Roll back
                         // instead of committing inconsistent shadow state.
                         tracing::error!("Failed to clear tombstone: {e}");
-                        *ver -= 1;
-                        self.inner.db_version_cache.store(*ver, Ordering::Release);
                         let _ = txn.rollback().await;
                         return Err(e);
                     }
@@ -1345,8 +1344,6 @@ impl WaveSyncDb {
                         Ok(map) => map,
                         Err(e) => {
                             tracing::error!("Failed to batch-upsert clock entries: {e}");
-                            *ver -= 1;
-                            self.inner.db_version_cache.store(*ver, Ordering::Release);
                             let _ = txn.rollback().await;
                             return Err(e);
                         }
@@ -1377,18 +1374,22 @@ impl WaveSyncDb {
         // does — an undrained capture row can never be lost, and a bookkept
         // row can never be drained twice.
         if let Err(e) = crate::capture::purge_capture_rows(&txn, max_seq).await {
-            *ver -= 1;
-            self.inner.db_version_cache.store(*ver, Ordering::Release);
             let _ = txn.rollback().await;
             return Err(e);
         }
 
         // Commit the whole bookkeeping batch with a single fsync.
-        if let Err(e) = txn.commit().await {
-            *ver -= 1;
-            self.inner.db_version_cache.store(*ver, Ordering::Release);
-            return Err(e);
-        }
+        txn.commit().await?;
+
+        // Committed: advance this handle's counter and the shared cache.
+        // `fetch_max`, never `store` — a concurrent Lamport bump or remote
+        // apply may already have raised the cache past this version, and
+        // lowering it would advertise (and floor the next write at) a stale
+        // value.
+        *ver = new_db_version;
+        self.inner
+            .db_version_cache
+            .fetch_max(new_db_version, Ordering::Release);
 
         // Release the lock before sending on sync_tx — we no longer touch
         // shadow tables, so further writes can proceed concurrently with

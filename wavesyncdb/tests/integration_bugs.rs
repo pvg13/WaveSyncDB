@@ -2946,3 +2946,245 @@ async fn test_119_null_clear_repaired_by_rbsr() {
     })
     .await;
 }
+
+// ===========================================================================
+// #120: a local write must be stamped strictly ABOVE every db_version the node
+// has already advertised. The drain used to stamp from a per-handle counter
+// loaded at startup and touched only by the drain itself, so after a
+// version-vector Lamport bump (or a remote apply) the next local write got a
+// version far below the one peers had recorded for this node. A peer that
+// missed the live push then asked for `> recorded` and never received it.
+//
+// Topology: B writes a backlog (high db_version), A syncs from B (Lamport
+// bump), C learns A's high version and goes offline. A writes while only B is
+// connected, so B acks the push and A drops it from its pending-push set.
+// B goes offline too, then C returns: the on-discovery version vector to A is
+// the only path that can carry A's write. Sync interval is far longer than
+// the test, so no periodic digest/RBSR round runs.
+//
+// Seeds 192–195 (192 A, 193 B, 194 C, 195 single-peer test).
+// ===========================================================================
+
+async fn make_task_peer_interval(
+    db_url: &str,
+    topic: &str,
+    seed: u8,
+    sync_interval: Duration,
+) -> wavesyncdb::WaveSyncDb {
+    let peer = WaveSyncDbBuilder::new(db_url, topic)
+        .with_node_id(common::make_node_id(seed))
+        .with_mdns_query_interval(Duration::from_millis(100))
+        .with_mdns_ttl(Duration::from_secs(5))
+        .with_sync_interval(sync_interval)
+        .build()
+        .await
+        .expect("Failed to create peer");
+    peer.schema()
+        .register(task::Entity)
+        .sync()
+        .await
+        .expect("Failed to sync schema");
+    peer
+}
+
+fn task_row(id: &str) -> task::ActiveModel {
+    task::ActiveModel {
+        id: Set(id.into()),
+        title: Set(format!("t-{id}")),
+        completed: Set(false),
+    }
+}
+
+async fn task_count(db: &impl ConnectionTrait) -> usize {
+    task::Entity::find()
+        .all(db)
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0)
+}
+
+/// The local db_version that stamped row `pk` (max over its clock entries).
+async fn row_db_version(db: &sea_orm::DatabaseConnection, pk: &str) -> u64 {
+    #[derive(FromQueryResult)]
+    struct V {
+        v: i64,
+    }
+    V::find_by_statement(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Sqlite,
+        "SELECT COALESCE(MAX(db_version), 0) AS v FROM _wavesync_tasks_clock WHERE pk = $1",
+        [pk.into()],
+    ))
+    .one(db)
+    .await
+    .unwrap()
+    .map(|r| r.v as u64)
+    .unwrap_or(0)
+}
+
+/// The db_version `db`'s node has persisted for `peer_id`.
+async fn recorded_peer_version(db: &sea_orm::DatabaseConnection, peer_id: &str) -> u64 {
+    peer_version_rows(db)
+        .await
+        .into_iter()
+        .find(|(p, _)| p == peer_id)
+        .map(|(_, v)| v)
+        .unwrap_or(0)
+}
+
+async fn peer_version_rows(db: &sea_orm::DatabaseConnection) -> Vec<(String, u64)> {
+    #[derive(FromQueryResult)]
+    struct R {
+        peer_id: String,
+        db_version: i64,
+    }
+    R::find_by_statement(sea_orm::Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        "SELECT peer_id, db_version FROM _wavesync_peer_versions".to_string(),
+    ))
+    .all(db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| (r.peer_id, r.db_version as u64))
+    .collect()
+}
+
+fn is_connected(observer: &wavesyncdb::WaveSyncDb, peer_id: &str) -> bool {
+    observer
+        .network_status()
+        .connected_peers
+        .iter()
+        .any(|p| p.peer_id.0 == peer_id)
+}
+
+#[tokio::test]
+async fn test_120_local_write_after_lamport_bump_reaches_vv_only_peer() {
+    common::init_test_tracing();
+    let topic = format!("test-120-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(30);
+    let slow = Duration::from_secs(600);
+    const BACKLOG: usize = 60;
+
+    // B builds a backlog alone: its db_version climbs to BACKLOG.
+    let url_b = mem_db("n120_b");
+    let b = make_task_peer_interval(&url_b, &topic, 193, slow).await;
+    for i in 0..BACKLOG {
+        task_row(&format!("b{i}")).insert(&b).await.unwrap();
+    }
+    assert!(b.db_version() >= BACKLOG as u64);
+
+    // A joins fresh and catches up from B: version-vector Lamport bump.
+    let url_a = mem_db("n120_a");
+    let a = make_task_peer_interval(&url_a, &topic, 192, slow).await;
+    assert_eventually("A catches up B's backlog", timeout, || async {
+        task_count(&a).await == BACKLOG
+    })
+    .await;
+    let a_peer = a.network_status().local_peer_id.0.clone();
+
+    // C joins and records A's (bumped) db_version.
+    let url_c = mem_db("n120_c");
+    let c = make_task_peer_interval(&url_c, &topic, 194, slow).await;
+    let c_peer = c.network_status().local_peer_id.0.clone();
+    assert_eventually(
+        "C catches up and records A's bumped version",
+        timeout,
+        || async {
+            task_count(&c).await == BACKLOG
+                && recorded_peer_version(c.inner(), &a_peer).await >= BACKLOG as u64
+        },
+    )
+    .await;
+    let c_recorded_a = recorded_peer_version(c.inner(), &a_peer).await;
+    tracing::info!(c_recorded_a, "C's recorded db_version for A");
+
+    // C goes offline; wait until A has noticed, so A's push of the next write
+    // is not owed to C (B's ack then drops it from A's pending set).
+    c.shutdown().await;
+    drop(c);
+    assert_eventually("A sees C disconnected", timeout, || async {
+        !is_connected(&a, &c_peer)
+    })
+    .await;
+
+    let a_before = a.db_version();
+    task_row("from_a").insert(&a).await.unwrap();
+    let a_after = a.db_version();
+    let stamped = row_db_version(a.inner(), "from_a").await;
+    tracing::info!(a_before, a_after, stamped, c_recorded_a, "A's local write");
+
+    assert_eventually("B receives A's write (and acks it)", timeout, || async {
+        task_count(&b).await == BACKLOG + 1
+    })
+    .await;
+    // Let the ack land before B leaves.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let b_peer = b.network_status().local_peer_id.0.clone();
+    b.shutdown().await;
+    drop(b);
+    assert_eventually("A sees B disconnected", timeout, || async {
+        !is_connected(&a, &b_peer)
+    })
+    .await;
+
+    // C returns: only A is around, and only the version vector can deliver.
+    let c = make_task_peer_interval(&url_c, &topic, 194, slow).await;
+    assert_eventually(
+        "C catches A's post-bump write via the version vector",
+        timeout,
+        || async {
+            task::Entity::find_by_id("from_a".to_string())
+                .one(&c)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        },
+    )
+    .await;
+
+    // The stamp itself: above what C recorded for A, and the reported version
+    // never moved backwards across the write.
+    assert!(
+        stamped > c_recorded_a,
+        "A stamped its write {stamped}, at or below the {c_recorded_a} C recorded for A"
+    );
+    assert!(
+        a_after >= a_before,
+        "db_version cache went backwards: {a_before} -> {a_after}"
+    );
+}
+
+/// Focused: a db_version raised outside this handle's drain (a persisted
+/// Lamport bump or a remote apply through another handle on the same file)
+/// must floor the next local write, and the reported version never drops.
+#[tokio::test]
+async fn test_120_local_write_stamped_above_persisted_bump() {
+    let topic = format!("test-120-focused-{}", Uuid::new_v4());
+    let a = make_task_peer_interval(&mem_db("n120_f"), &topic, 195, Duration::from_secs(600)).await;
+    task_row("r0").insert(&a).await.unwrap();
+    let first = row_db_version(a.inner(), "r0").await;
+
+    const BUMP: u64 = 500;
+    wavesyncdb::shadow::set_db_version(a.inner(), BUMP)
+        .await
+        .unwrap();
+
+    let before = a.db_version();
+    task_row("r1").insert(&a).await.unwrap();
+    let after = a.db_version();
+    let stamped = row_db_version(a.inner(), "r1").await;
+    assert!(first < BUMP);
+    assert!(
+        stamped > BUMP,
+        "write stamped {stamped}, not above bump {BUMP}"
+    );
+    assert!(
+        after >= before,
+        "db_version went backwards: {before} -> {after}"
+    );
+    assert!(after >= stamped);
+
+    task_row("r2").insert(&a).await.unwrap();
+    assert!(row_db_version(a.inner(), "r2").await > stamped);
+}

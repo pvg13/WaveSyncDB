@@ -18,6 +18,16 @@
   converged. Every tiebreak and fingerprint site now goes through one
   canonical encoding (`conflict::value_tiebreak_bytes`), byte-identical to
   what native already used, so existing native ordering is unchanged.
+- **A local write is always stamped above every db_version already
+  advertised (#120).** The local-write path stamped from its own counter,
+  which ignored version-vector Lamport bumps and remote applies. After a
+  catch-up from a peer far ahead, the next local write got a version far
+  below the one other peers had recorded for this node, and a peer that
+  missed the live push never received it through catch-up. The next version
+  is now allocated inside the write transaction from the maximum of the
+  in-memory counter, the shared cache and the persisted counter, and is
+  persisted in that transaction. The shared cache only moves forward, and a
+  late Lamport persist can no longer lower the stored counter.
 
 No wire-protocol or on-disk-format change.
 
