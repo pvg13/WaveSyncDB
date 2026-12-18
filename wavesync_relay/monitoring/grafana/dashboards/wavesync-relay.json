@@ -426,7 +426,8 @@
      "legendFormat": "{{topic}}",
      "refId": "A"
     }
-   ]
+   ],
+   "description": "Topic labels are bounded: each relay process labels at most 256 distinct topics (first seen, first labelled); every later topic is summed under topic=\"other\". Any client can send arbitrary topic strings, so per-topic series were unbounded."
   },
   {
    "id": 10,
@@ -489,7 +490,8 @@
      "legendFormat": "denied",
      "refId": "B"
     }
-   ]
+   ],
+   "description": "Topic labels are bounded: each relay process labels at most 256 distinct topics (first seen, first labelled); every later topic is summed under topic=\"other\". Any client can send arbitrary topic strings, so per-topic series were unbounded."
   },
   {
    "id": 11,
@@ -610,7 +612,8 @@
      "legendFormat": "{{topic}}",
      "refId": "A"
     }
-   ]
+   ],
+   "description": "Topic labels are bounded: each relay process labels at most 256 distinct topics (first seen, first labelled); every later topic is summed under topic=\"other\". Any client can send arbitrary topic strings, so per-topic series were unbounded."
   },
   {
    "id": 14,
@@ -775,7 +778,8 @@
      "legendFormat": "{{topic}}",
      "refId": "A"
     }
-   ]
+   ],
+   "description": "Topic labels are bounded: each relay process labels at most 256 distinct topics (first seen, first labelled); every later topic is summed under topic=\"other\". Any client can send arbitrary topic strings, so per-topic series were unbounded."
   },
   {
    "id": 17,
@@ -1010,7 +1014,8 @@
      "legendFormat": "{{outcome}}",
      "refId": "A"
     }
-   ]
+   ],
+   "description": "Outcome only (no topic label). \"rate_limited\" = per-peer / per-IP count or byte budget exhausted; \"busy\" = append queue full; \"quota_exceeded\" = entry larger than the whole global cap (global pressure now evicts the largest topic instead of refusing)."
   },
   {
    "id": 22,
@@ -1126,8 +1131,18 @@
      "expr": "rate(relay_mailbox_fetched_entries_total[5m])",
      "legendFormat": "entries",
      "refId": "B"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "rate(relay_mailbox_fetches_rate_limited_total[5m])",
+     "legendFormat": "rate limited",
+     "refId": "C"
     }
-   ]
+   ],
+   "description": "Topic labels are bounded: each relay process labels at most 256 distinct topics (first seen, first labelled); every later topic is summed under topic=\"other\". Any client can send arbitrary topic strings, so per-topic series were unbounded."
   },
   {
    "id": 24,

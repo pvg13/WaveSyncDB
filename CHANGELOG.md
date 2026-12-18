@@ -126,6 +126,45 @@
 
 No wire-protocol or on-disk-format change.
 
+### Security (relay)
+- **Rendezvous no longer enumerates group topics (#124).** The stock
+  libp2p-rendezvous server answers a `Discover` without a namespace with the
+  registrations of every namespace, and on this relay a namespace is the
+  group's derived topic — the string the mailbox and push handlers treat as
+  a capability. One anonymous request listed every active group. The relay
+  now runs its own copy of the rendezvous server (same wire format, protocol
+  id `/rendezvous/1.0.0`, limits and TTLs) that answers a namespace-less
+  `Discover` with `E_INVALID_NAMESPACE`. `wavesyncdb` clients always discover
+  by namespace and are unaffected.
+- **One client can no longer exhaust the global mailbox quota (#123).**
+  Append rate state now survives disconnects (it used to be dropped when the
+  peer's last connection closed, so reconnecting refilled it) and is keyed by
+  PeerId *and* public source IP (IPv6 per /64), so minting fresh PeerIds no
+  longer mints fresh budget. Appends are budgeted in bytes as well as count.
+  When the global cap is reached, the relay evicts the oldest entries of the
+  topic using the most bytes instead of refusing every tenant's appends;
+  readers of the evicted topic see the usual gap → reconcile signal. New
+  knobs: `MAILBOX_APPEND_BYTES_PER_MIN` (default 8 MiB),
+  `MAILBOX_APPEND_BYTES_BURST` (default 128 MiB),
+  `MAILBOX_IP_BUDGET_MULTIPLIER` (default 4; 0 = PeerId only).
+  `MAILBOX_MAX_ENTRY_BYTES` stays at 4 MiB: clients send whole changesets and
+  whole rows, so a lower cap would reject entries accepted today.
+- **Mailbox Fetch is rate limited and no longer runs on the event loop;
+  metric topic labels are bounded (#125).** Fetch (up to 8 MiB read per
+  request) had no rate limit and, like Append, awaited SQLite inside the
+  relay's single swarm loop, so one client looping Fetch stalled
+  reservations, circuits, identify and rendezvous for everyone. Fetches now
+  spend a per-peer / per-IP budget (new `MAILBOX_FETCHES_PER_MIN`, default
+  120) and are refused with the existing `RateLimited` error; store work runs
+  on background workers (appends on one worker, in arrival order, so seq
+  assignment is unchanged) and answers flow back through a channel. A full
+  append queue answers `RateLimited` too. Metrics: each relay process now
+  labels at most 256 distinct topics, later ones fold into `topic="other"`
+  (rendezvous registrations, push notifies, mailbox fetches, circuits);
+  `relay_mailbox_appends_total` drops its `topic` label (outcome only, new
+  outcome `busy`); new counter `relay_mailbox_fetches_rate_limited_total`.
+  The Grafana dashboard is updated to match.
+
 ## v0.10.0 — 18/12/2026
 
 Crate versions: `wavesyncdb` 0.10.0, `wavesyncdb_derive` 0.3.1 (unchanged),

@@ -38,7 +38,8 @@ pub struct MailboxLimits {
     pub max_topic_entries: u64,
     /// Per-topic byte cap; exceeding appends evict the oldest entries.
     pub max_topic_bytes: u64,
-    /// Global byte cap across all topics; exceeding appends are rejected.
+    /// Global byte cap across all topics; an append that would exceed it
+    /// evicts the oldest entries of the topic(s) using the most bytes.
     pub max_total_bytes: u64,
 }
 
@@ -47,7 +48,8 @@ pub struct MailboxLimits {
 pub enum AppendError {
     /// Entry exceeds `max_entry_bytes`.
     TooLarge,
-    /// The global byte cap is exhausted.
+    /// The entry alone is larger than the global byte cap (it could never
+    /// fit, whatever was evicted).
     QuotaExceeded,
     /// Underlying storage error.
     Db(sqlx::Error),
@@ -74,8 +76,9 @@ impl std::fmt::Display for AppendError {
 pub struct Appended {
     pub seq: u64,
     pub epoch: u64,
-    /// Entries evicted from the head of this topic's log to stay under the
-    /// per-topic caps (metrics; laggard readers detect this as a gap).
+    /// Entries evicted to make room: from the head of this topic's log for
+    /// the per-topic caps, plus any evicted from the largest topic(s) for the
+    /// global cap (metrics; laggard readers detect this as a gap).
     pub evicted: u64,
 }
 
@@ -179,8 +182,14 @@ impl MailboxStore {
     /// Per-topic caps evict the OLDEST entries rather than rejecting: new
     /// writes must always land (that is the durability promise), and evicted
     /// history is recoverable by laggards via the gap → reconcile fallback.
-    /// The global byte cap rejects instead — it is the operator's disk
-    /// protection, and eviction there would let one topic starve the rest.
+    ///
+    /// The global byte cap (the operator's disk protection) evicts too, but
+    /// from the topic using the MOST bytes, oldest first (#123). It used to
+    /// reject instead, which let one client that filled the store — no group
+    /// key needed, any topic string is accepted — refuse every other
+    /// tenant's appends until the TTL ran out. Charging the largest topic
+    /// keeps small groups working under pressure; the victim's readers see
+    /// the same gap → reconcile signal as for per-topic eviction.
     pub async fn append(
         &self,
         topic: &str,
@@ -200,15 +209,21 @@ impl MailboxStore {
             .map_err(AppendError::Db)?;
 
         let result: Result<Appended, AppendError> = async {
-            // Global cap first — reject before assigning a seq.
+            // Global cap first — make room before assigning a seq.
+            if size > self.limits.max_total_bytes {
+                return Err(AppendError::QuotaExceeded);
+            }
             let total: i64 =
                 sqlx::query("SELECT COALESCE(SUM(total_bytes), 0) FROM mailbox_topics")
                     .fetch_one(&mut *conn)
                     .await?
                     .get(0);
-            if total as u64 + size > self.limits.max_total_bytes {
-                return Err(AppendError::QuotaExceeded);
-            }
+            let over = (total.max(0) as u64 + size).saturating_sub(self.limits.max_total_bytes);
+            let globally_evicted = if over > 0 {
+                evict_for_global_cap(&mut conn, over).await?
+            } else {
+                0
+            };
 
             let (epoch, seq) = get_or_create_topic_head(&mut conn, topic).await?;
 
@@ -237,7 +252,7 @@ impl MailboxStore {
             .execute(&mut *conn)
             .await?;
 
-            let evicted = evict_over_caps(&mut conn, topic, &self.limits).await?;
+            let evicted = evict_over_caps(&mut conn, topic, &self.limits).await? + globally_evicted;
 
             Ok(Appended {
                 seq,
@@ -476,6 +491,98 @@ async fn evict_over_caps(
     Ok(evicted)
 }
 
+/// Free at least `need` bytes for the global cap by deleting the oldest
+/// entries of the topic currently using the most bytes, moving on to the
+/// next-largest if that one empties. Must run inside the append's IMMEDIATE
+/// transaction. Returns the number of entries deleted.
+async fn evict_for_global_cap(
+    conn: &mut sqlx::SqliteConnection,
+    mut need: u64,
+) -> Result<u64, sqlx::Error> {
+    let mut evicted = 0u64;
+    while need > 0 {
+        let Some(victim) = sqlx::query(
+            "SELECT topic, total_bytes FROM mailbox_topics
+             WHERE total_bytes > 0
+             ORDER BY total_bytes DESC, topic ASC
+             LIMIT 1",
+        )
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            break;
+        };
+        let topic: String = victim.get(0);
+        let topic_bytes: i64 = victim.get(1);
+
+        // Smallest prefix of the log (oldest first) whose sizes add up to
+        // `need`; if the whole topic is smaller, all of it goes.
+        let cutoff = sqlx::query(
+            "SELECT seq, cum FROM (
+                 SELECT seq, SUM(size) OVER (ORDER BY seq) AS cum
+                 FROM mailbox_entries WHERE topic = ?1
+             ) WHERE cum >= ?2 ORDER BY seq ASC LIMIT 1",
+        )
+        .bind(&topic)
+        .bind(need as i64)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let (deleted, freed) = match cutoff {
+            Some(row) => {
+                let seq: i64 = row.get(0);
+                let cum: i64 = row.get(1);
+                let n = sqlx::query("DELETE FROM mailbox_entries WHERE topic = ?1 AND seq <= ?2")
+                    .bind(&topic)
+                    .bind(seq)
+                    .execute(&mut *conn)
+                    .await?
+                    .rows_affected();
+                (n, cum.max(0) as u64)
+            }
+            None => {
+                let n = sqlx::query("DELETE FROM mailbox_entries WHERE topic = ?1")
+                    .bind(&topic)
+                    .execute(&mut *conn)
+                    .await?
+                    .rows_affected();
+                (n, topic_bytes.max(0) as u64)
+            }
+        };
+        reconcile_topic_head(&mut *conn, &topic).await?;
+        evicted += deleted;
+        if deleted == 0 {
+            // Counters said bytes but no rows backed them; the reconcile
+            // above zeroed the counters, so the next pass picks another
+            // topic. Guard against looping on a corrupt row anyway.
+            continue;
+        }
+        need = need.saturating_sub(freed);
+    }
+    Ok(evicted)
+}
+
+/// Recompute one topic head from its surviving entries (same rules as
+/// [`reconcile_topic_heads`]).
+async fn reconcile_topic_head(
+    conn: &mut sqlx::SqliteConnection,
+    topic: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE mailbox_topics SET
+             first_retained_seq = COALESCE(
+                 (SELECT MIN(seq) FROM mailbox_entries e WHERE e.topic = ?1),
+                 next_seq),
+             entry_count = (SELECT COUNT(*) FROM mailbox_entries e WHERE e.topic = ?1),
+             total_bytes = COALESCE(
+                 (SELECT SUM(size) FROM mailbox_entries e WHERE e.topic = ?1), 0)
+         WHERE topic = ?1",
+    )
+    .bind(topic)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// After a GC delete, restore every head row's invariants from the surviving
 /// entries: `first_retained_seq` = min surviving seq (or `next_seq` when the
 /// log emptied), counters recomputed. Head rows are never deleted.
@@ -686,14 +793,97 @@ mod tests {
         assert_eq!(r.latest_seq, 0);
     }
 
+    /// #123: global-cap pressure evicts the oldest entries of the topic
+    /// using the most bytes, instead of refusing every tenant's appends.
     #[tokio::test]
-    async fn global_byte_cap_rejects() {
+    async fn global_cap_evicts_largest_topic_oldest_first() {
+        // Each entry is 24 + 100 = 124 bytes; the cap holds 8 of them.
         let store = mem_store_with(MailboxLimits {
-            max_total_bytes: 200,
+            max_total_bytes: 8 * 124,
             ..limits()
         })
         .await;
-        store.append("t", &[0; 24], &[0; 100], 1000).await.unwrap();
+        for i in 0..6u8 {
+            store
+                .append("big", &[i; 24], &[i; 100], 1000)
+                .await
+                .unwrap();
+        }
+        store
+            .append("small", &[9; 24], &[9; 100], 1000)
+            .await
+            .unwrap();
+        store
+            .append("mid", &[8; 24], &[8; 100], 1000)
+            .await
+            .unwrap();
+
+        // Store is full (8 x 124). A small tenant can still append; the
+        // bytes come out of "big", oldest first.
+        let appended = store
+            .append("small", &[7; 24], &[7; 100], 1001)
+            .await
+            .expect("small topic must still be able to append");
+        assert_eq!(appended.seq, 2);
+
+        let big = store.fetch("big", 0, 100, u64::MAX).await.unwrap();
+        assert_eq!(
+            big.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5, 6]
+        );
+        // Gap stays detectable for big's laggard readers.
+        assert_eq!(big.first_retained_seq, 2);
+        let small = store.fetch("small", 0, 100, u64::MAX).await.unwrap();
+        assert_eq!(small.entries.len(), 2);
+        let mid = store.fetch("mid", 0, 100, u64::MAX).await.unwrap();
+        assert_eq!(mid.entries.len(), 1);
+
+        let (entries, bytes) = store.stats().await.unwrap();
+        assert_eq!(entries, 8);
+        assert_eq!(bytes, 8 * 124);
+    }
+
+    /// Eviction spills over to the next-largest topic when the largest one
+    /// alone cannot free enough, and the appending topic itself is fair game
+    /// when it is the largest.
+    #[tokio::test]
+    async fn global_cap_eviction_spans_topics_and_includes_self() {
+        let store = mem_store_with(MailboxLimits {
+            max_total_bytes: 4 * 124,
+            ..limits()
+        })
+        .await;
+        store.append("a", &[0; 24], &[0; 100], 1000).await.unwrap();
+        store.append("a", &[1; 24], &[1; 100], 1000).await.unwrap();
+        store.append("b", &[2; 24], &[2; 100], 1000).await.unwrap();
+        store.append("c", &[3; 24], &[3; 100], 1000).await.unwrap();
+        // "a" is largest (2 entries): its oldest goes.
+        store.append("a", &[4; 24], &[4; 100], 1001).await.unwrap();
+        let a = store.fetch("a", 0, 100, u64::MAX).await.unwrap();
+        assert_eq!(
+            a.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        // A 3-entry-sized append needs three slots: drains "a" (largest)
+        // and then more.
+        store
+            .append("d", &[5; 24], &[5; 3 * 124 - 24], 1002)
+            .await
+            .unwrap();
+        let (_, bytes) = store.stats().await.unwrap();
+        assert!(bytes <= 4 * 124, "{bytes}");
+        let d = store.fetch("d", 0, 100, u64::MAX).await.unwrap();
+        assert_eq!(d.entries.len(), 1);
+    }
+
+    /// An entry that could never fit under the global cap is still refused.
+    #[tokio::test]
+    async fn global_cap_rejects_entry_larger_than_cap() {
+        let store = mem_store_with(MailboxLimits {
+            max_total_bytes: 100,
+            ..limits()
+        })
+        .await;
         let err = store.append("u", &[1; 24], &[1; 100], 1001).await;
         assert!(matches!(err, Err(AppendError::QuotaExceeded)));
     }
