@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **The browser engine acks a push only after it commits (#122).** Like the
+  native engine before #122, the web client sent `PushAck` even when applying
+  the push failed (nothing persisted). The sender then dropped the push from
+  its redelivery set. A failed apply now leaves the push un-acked, so the
+  sender redelivers it.
+
 - **A new column's value is kept even when it arrives for a row deleted
   here (#129, follow-up to #117).** During a staged rollout, a cell for a
   column this build doesn't know yet was dropped instead of quarantined if

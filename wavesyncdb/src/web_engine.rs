@@ -2510,7 +2510,7 @@ async fn apply_remote_changeset_loopback(
     peer: &str,
     changeset: &SyncChangeset,
 ) {
-    apply_remote_changeset_inner(group, Some(peer), changeset).await;
+    let _ = apply_remote_changeset_inner(group, Some(peer), changeset).await;
 }
 
 /// Apply an incoming changeset through the shared sync core
@@ -2531,11 +2531,15 @@ async fn apply_remote_changeset_loopback(
 /// `peer_key: None` applies the data WITHOUT advancing any peer's catch-up
 /// cursor — used for reconcile-transferred cells, whose changeset carries
 /// the originator's clocks rather than the sending peer's `db_version`.
+///
+/// Returns `true` only if the changes committed (an ephemeral client has
+/// nothing to commit, so its successful apply counts). A caller that acks
+/// the sender must gate the ack on this (#122).
 async fn apply_remote_changeset_inner(
     group: &WebGroupState,
     peer_key: Option<&str>,
     changeset: &SyncChangeset,
-) {
+) -> bool {
     // Lamport receive rule: jump to max(local, remote), then one step for
     // this apply event. The new value is persisted inside the SAME atomic
     // batch as the data (previously the max-bump was a separate
@@ -2579,6 +2583,7 @@ async fn apply_remote_changeset_inner(
             for change in applied {
                 let _ = group.resolved_tx.send(change);
             }
+            true
         }
         Err(e) => {
             tracing::warn!(
@@ -2589,6 +2594,7 @@ async fn apply_remote_changeset_inner(
             if *dv == next_db_version {
                 *dv = prev_db_version;
             }
+            false
         }
     }
 }
@@ -3637,12 +3643,24 @@ async fn handle_snapshot_event(
                     }
 
                     let _ = group.inbound_tx.send(changeset.clone());
-                    apply_remote_changeset(group, &peer, &changeset).await;
-
-                    let _ = swarm
-                        .behaviour_mut()
-                        .snapshot
-                        .send_response(channel, SyncResponse::PushAck);
+                    // Ack only a committed apply (#122, mirroring native). On a
+                    // failed apply the channel is dropped unanswered: the
+                    // sender sees an outbound failure, keeps the push in its
+                    // redelivery set and resends it — an ack here would make
+                    // it forget a push that never landed.
+                    if apply_remote_changeset(group, &peer, &changeset).await {
+                        let _ = swarm
+                            .behaviour_mut()
+                            .snapshot
+                            .send_response(channel, SyncResponse::PushAck);
+                    } else {
+                        tracing::warn!(
+                            "WebSyncClient: push from {peer} (db_v={}) did not commit; \
+                             leaving it un-acked so the sender redelivers it",
+                            changeset.db_version
+                        );
+                        drop(channel);
+                    }
                 }
                 // Real-network VersionVector handler. Verify HMAC + topic,
                 // scan persisted shadow for changes the peer hasn't seen,
@@ -4083,7 +4101,10 @@ async fn handle_snapshot_event(
                     changes,
                 };
                 let _ = group.inbound_tx.send(changeset.clone());
-                apply_remote_changeset(group, &peer, &changeset).await;
+                // A failed apply already left the cursor in place (it is
+                // persisted in the same batch), so the next catch-up
+                // re-requests this range; nothing else to undo here.
+                let _ = apply_remote_changeset(group, &peer, &changeset).await;
             }
             SyncResponse::PushAck
             | SyncResponse::IdentityAck
@@ -4112,12 +4133,13 @@ async fn handle_snapshot_event(
 /// On ephemeral clients (no store), every change is treated as a winner
 /// and emitted unchanged, since there is no local state to compare.
 /// Swarm alias for [`apply_remote_changeset_inner`].
+/// Returns whether the apply committed; see [`apply_remote_changeset_inner`].
 async fn apply_remote_changeset(
     group: &WebGroupState,
     peer: &LibPeerId,
     changeset: &SyncChangeset,
-) {
-    apply_remote_changeset_inner(group, Some(&peer.to_string()), changeset).await;
+) -> bool {
+    apply_remote_changeset_inner(group, Some(&peer.to_string()), changeset).await
 }
 
 fn build_push_request(
