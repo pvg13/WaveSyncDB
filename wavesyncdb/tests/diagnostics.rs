@@ -96,7 +96,7 @@ async fn test_diagnostics_counters_fire_during_two_peer_sync() {
     );
 }
 
-// Node ID seeds 72-73 (see CLAUDE.md Section 6 seed range table).
+// Node ID seeds 72-73 (see the test seed range table).
 #[tokio::test]
 async fn test_diagnostics_byte_accounting_relay_vs_direct() {
     common::init_test_tracing();

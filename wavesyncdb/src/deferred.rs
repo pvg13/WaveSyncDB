@@ -329,7 +329,7 @@ mod tests {
     const SITE_B: NodeId = NodeId([2u8; 16]);
 
     // Single-connection in-memory DB, as in `shadow.rs`'s unit tests. The
-    // file-based rule in CLAUDE.md §6 exists for MULTI-connection tests, where
+    // file-based test-DB rule exists for MULTI-connection tests, where
     // SeaORM's pool would hand each connection its own empty in-memory database;
     // nothing here opens a second connection.
     async fn test_db() -> DatabaseConnection {

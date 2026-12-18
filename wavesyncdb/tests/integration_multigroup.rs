@@ -1,7 +1,7 @@
 //! Multi-group sync (issue #62): one libp2p node/swarm serving N independent
 //! sync groups, each backed by its own SQLite DB.
 //!
-//! Node ID seeds: 240–259 (see CLAUDE.md §6). Run single-threaded (Rule 2.13):
+//! Node ID seeds: 240–259 (see the test seed range table). Run single-threaded (Rule 2.13):
 //!   cargo test -p wavesyncdb --test integration_multigroup -- --test-threads=1
 
 // Native-only (real engine, SQLite, libp2p). `wasm-pack test` runs `cargo

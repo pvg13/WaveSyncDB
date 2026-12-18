@@ -942,7 +942,7 @@ async fn test_peer_version_hydration_no_missed_changes_across_restart() {
 // channel when `EngineCommand::Shutdown` broke the loop were dropped, so the
 // tail of the burst never reached the reader.
 //
-// Seeds 220–221 (see CLAUDE.md §6).
+// Seeds 220–221.
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_h6_graceful_shutdown_flushes_pending_writes() {
@@ -1081,7 +1081,7 @@ async fn test_n2_shadow_failure_fails_closed_on_delete() {
 // every connected peer reports via_relay == false. (The relayed path needs a
 // real relay server and is covered by the e2e suite, not this in-process test.)
 //
-// Seeds 222–223 (see CLAUDE.md §6).
+// Seeds 222–223.
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_84_relay_cost_telemetry_classifies_direct() {
@@ -1148,7 +1148,7 @@ async fn test_84_relay_cost_telemetry_classifies_direct() {
 // We assert the `reconcile_converged` diagnostic advances on both peers after a
 // write propagates and they settle.
 //
-// Seeds 226-227 (see CLAUDE.md §6).
+// Seeds 226-227.
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_82_reconcile_proves_convergence() {
@@ -1209,7 +1209,7 @@ async fn test_82_reconcile_proves_convergence() {
 // own engine didn't originate the write). Because VV is gated, only RBSR can
 // carry those rows to B.
 //
-// Seeds 224 (out-of-band writer), 228 (A), 229 (B). See CLAUDE.md §6.
+// Seeds 224 (out-of-band writer), 228 (A), 229 (B).
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_82_rbsr_repairs_divergence_without_version_vector() {
@@ -1307,7 +1307,7 @@ async fn test_82_rbsr_repairs_divergence_without_version_vector() {
 // interval suppresses — so the redelivery deterministically fires at least
 // once to clear the entry.)
 //
-// Seeds 233, 234. See CLAUDE.md §6.
+// Seeds 233, 234.
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_81_pending_push_redelivers_to_late_peer() {
@@ -2788,7 +2788,7 @@ async fn test_117_replay_does_not_resurrect_a_deleted_row() {
 // never puts it in its pending-push retry set. Only a catch-up path can then
 // carry it to B.
 //
-// Seeds 156–158 (VV variant) and 182–184 (RBSR variant). See CLAUDE.md §6.
+// Seeds 156–158 (VV variant) and 182–184 (RBSR variant).
 // ===========================================================================
 
 async fn make_typed_peer_interval(

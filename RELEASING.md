@@ -90,7 +90,7 @@ dep floor in the same release); **PATCH** for additive emissions and fixes.
    (Mediterranea rev bump — protocol/derivation changes make stragglers
    silently unpairable), then the web bundle rebuild.
 8. Update the compatibility matrix (§4) and, if any rule here changed, the
-   CLAUDE.md release section.
+   contributor guidelines' release section.
 
 ## 4. Compatibility matrix
 
