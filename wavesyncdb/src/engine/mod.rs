@@ -3741,6 +3741,15 @@ impl EngineRunner {
             ..
         } = event
         {
+            // Only the configured relay may challenge us: the response carries
+            // the managed-relay API key and our signature over a nonce the
+            // requester chose. The protocol is registered as Full, so any
+            // connected peer can send a challenge; dropping `channel` closes
+            // the stream without answering (#118).
+            if !is_configured_relay(self.config.relay_server.as_ref(), peer) {
+                tracing::warn!("Ignoring auth challenge from non-relay peer {peer}");
+                return;
+            }
             let api_key = match &self.api_key {
                 Some(k) => k.clone(),
                 None => {
@@ -3784,6 +3793,14 @@ impl EngineRunner {
             ..
         } = event
         {
+            // A verdict only counts from the configured relay. Any other peer
+            // could otherwise forge a rejection and make us emit EngineFailed
+            // (#118). Drop the channel without acking.
+            if !is_configured_relay(self.config.relay_server.as_ref(), peer) {
+                tracing::warn!("Ignoring auth result from non-relay peer {peer}");
+                return;
+            }
+
             // Ack immediately
             let _ = self
                 .swarm
@@ -3805,6 +3822,18 @@ impl EngineRunner {
             }
         }
     }
+}
+
+/// `true` iff `peer` is the relay this engine is configured to use: the
+/// trailing `/p2p/<id>` of `relay_server` (the active one — failover rotates
+/// it). That identity is authenticated by the Noise handshake, so it cannot be
+/// spoofed by another peer. A relay address without a pinned peer id matches
+/// nobody: the managed-relay handshake fails closed rather than trusting any
+/// connected peer.
+fn is_configured_relay(relay_server: Option<&Multiaddr>, peer: libp2p::PeerId) -> bool {
+    relay_server.is_some_and(|addr| {
+        matches!(addr.iter().last(), Some(libp2p::multiaddr::Protocol::P2p(id)) if id == peer)
+    })
 }
 
 /// Partition a flat list of bootstrap multiaddrs into two buckets:
@@ -3833,6 +3862,9 @@ fn group_bootstrap_addrs(
     }
     (grouped, suffixless)
 }
+
+#[cfg(test)]
+mod auth_guard_tests;
 
 #[cfg(test)]
 mod tests {
