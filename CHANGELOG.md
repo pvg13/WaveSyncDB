@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- **HMAC verification can no longer fail open (#129).** The native engine
+  verified a message's tag only if re-serializing it succeeded; on a
+  serialization error it skipped the check and applied the message. Every
+  verify site now goes through one helper that treats a serialization error
+  as a failed verification and drops the message. (Not reachable with
+  today's message types; the browser engine already failed closed.)
+
 - **A malformed reconcile range no longer crashes the engine (#127).** A
   reconciliation entry whose lower bound sorted after its upper bound made
   the receiver slice its cell list backwards and panic — on the web this

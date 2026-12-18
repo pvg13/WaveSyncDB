@@ -156,6 +156,50 @@ impl GroupKey {
     }
 }
 
+/// Outcome of [`GroupKey::verify_message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacCheck {
+    /// The tag matches. Carries the verified byte length (for wire accounting).
+    Valid(usize),
+    /// The tag does not match. Carries the byte length (for wire accounting).
+    Invalid(usize),
+    /// The message could not be serialized, so nothing could be verified.
+    /// Callers must DROP the message — never fall through to applying it.
+    Unserializable,
+}
+
+impl MacCheck {
+    /// `true` only for a verified tag. Fail-closed: anything else is "drop".
+    pub fn is_valid(self) -> bool {
+        matches!(self, MacCheck::Valid(_))
+    }
+
+    /// Bytes that were MAC'd, if serialization succeeded.
+    pub fn wire_len(self) -> Option<usize> {
+        match self {
+            MacCheck::Valid(n) | MacCheck::Invalid(n) => Some(n),
+            MacCheck::Unserializable => None,
+        }
+    }
+}
+
+impl GroupKey {
+    /// Verify `tag` against the canonical serialization of `unsigned` (the
+    /// message with its `hmac` field set to `None`).
+    ///
+    /// Exists so the "serialize, then verify" step can never fail open: a
+    /// serialization error yields [`MacCheck::Unserializable`], which callers
+    /// treat as a verification failure (#129). The MAC'd bytes are exactly
+    /// `serde_json::to_vec(unsigned)`, unchanged from the signing side.
+    pub fn verify_message<T: serde::Serialize>(&self, unsigned: &T, tag: &[u8; 32]) -> MacCheck {
+        match serde_json::to_vec(unsigned) {
+            Ok(bytes) if self.verify(&bytes, tag) => MacCheck::Valid(bytes.len()),
+            Ok(bytes) => MacCheck::Invalid(bytes.len()),
+            Err(_) => MacCheck::Unserializable,
+        }
+    }
+}
+
 impl std::fmt::Debug for GroupKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GroupKey").finish_non_exhaustive()
@@ -219,6 +263,35 @@ impl GroupKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message whose serialization always fails — stands in for any future
+    /// type that can't be encoded, to exercise the fail-closed branch.
+    struct Unencodable;
+    impl serde::Serialize for Unencodable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot encode"))
+        }
+    }
+
+    #[test]
+    fn verify_message_fails_closed_on_serialize_error() {
+        let gk = GroupKey::from_passphrase("pw", "app");
+        // Even the tag that would be "correct" for empty input must not pass.
+        let tag = gk.mac(b"");
+        let check = gk.verify_message(&Unencodable, &tag);
+        assert_eq!(check, MacCheck::Unserializable);
+        assert!(!check.is_valid());
+        assert_eq!(check.wire_len(), None);
+
+        // Sanity: the normal paths still behave.
+        let msg = serde_json::json!({"a": 1});
+        let good = gk.mac(&serde_json::to_vec(&msg).unwrap());
+        assert!(gk.verify_message(&msg, &good).is_valid());
+        assert!(matches!(
+            gk.verify_message(&msg, &[0u8; 32]),
+            MacCheck::Invalid(_)
+        ));
+    }
 
     #[test]
     fn test_deterministic_and_salted() {

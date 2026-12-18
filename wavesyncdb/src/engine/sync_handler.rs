@@ -150,19 +150,22 @@ impl EngineRunner {
                                         topic: peer_topic.clone(),
                                         hmac: None,
                                     };
-                                if let Ok(bytes) = serde_json::to_vec(&verify_resp) {
-                                    // Counted regardless of verify outcome — the
-                                    // bytes were spent on the wire either way.
-                                    self.record_wire_bytes(&peer, bytes.len() as u64, true);
-                                    if !gk.verify(&bytes, &tag) {
-                                        tracing::debug!(
-                                            peer = %peer,
-                                            topic = %short_topic(&effective),
-                                            reason = "hmac_verify_failed",
-                                            "rejecting sync response with invalid HMAC"
-                                        );
-                                        return;
-                                    }
+                                // Fail closed: a message that can't be re-serialized is dropped
+                                // exactly like one whose tag doesn't verify (#129).
+                                let check = gk.verify_message(&verify_resp, &tag);
+                                // Counted regardless of verify outcome — the
+                                // bytes were spent on the wire either way.
+                                if let Some(len) = check.wire_len() {
+                                    self.record_wire_bytes(&peer, len as u64, true);
+                                }
+                                if !check.is_valid() {
+                                    tracing::debug!(
+                                        peer = %peer,
+                                        topic = %short_topic(&effective),
+                                        reason = "hmac_verify_failed",
+                                        "rejecting sync response with invalid HMAC"
+                                    );
+                                    return;
                                 }
                             }
 
@@ -516,16 +519,19 @@ impl EngineRunner {
                 topic: peer_topic.clone(),
                 hmac: None,
             };
-            if let Ok(bytes) = serde_json::to_vec(&verify_req) {
-                // Counted regardless of verify outcome — the bytes were spent
-                // on the wire either way.
-                self.record_wire_bytes(&peer, bytes.len() as u64, true);
-                if !gk.verify(&bytes, &tag) {
-                    // Per-group HMAC failure for a topic we hold → time-boxed
-                    // rejection with backoff (Rule 2.8 / N6).
-                    self.reject_peer_for_group(&effective, peer);
-                    return;
-                }
+            // Fail closed: a message that can't be re-serialized is dropped
+            // exactly like one whose tag doesn't verify (#129).
+            let check = gk.verify_message(&verify_req, &tag);
+            // Counted regardless of verify outcome — the bytes were spent
+            // on the wire either way.
+            if let Some(len) = check.wire_len() {
+                self.record_wire_bytes(&peer, len as u64, true);
+            }
+            if !check.is_valid() {
+                // Per-group HMAC failure for a topic we hold → time-boxed
+                // rejection with backoff (Rule 2.8 / N6).
+                self.reject_peer_for_group(&effective, peer);
+                return;
             }
             // HMAC verified — mark peer as a member of THIS group, and clear any
             // prior rejection backoff (it just proved the right key — recovery).
@@ -740,16 +746,19 @@ impl EngineRunner {
                 topic: peer_topic.clone(),
                 hmac: None,
             };
-            if let Ok(bytes) = serde_json::to_vec(&verify_req) {
-                // Counted regardless of verify outcome — the bytes were spent
-                // on the wire either way.
-                self.record_wire_bytes(&peer, bytes.len() as u64, true);
-                if !gk.verify(&bytes, &tag) {
-                    // Per-group HMAC failure for a topic we hold → time-boxed
-                    // rejection with backoff (Rule 2.8 / N6).
-                    self.reject_peer_for_group(&effective, peer);
-                    return;
-                }
+            // Fail closed: a message that can't be re-serialized is dropped
+            // exactly like one whose tag doesn't verify (#129).
+            let check = gk.verify_message(&verify_req, &tag);
+            // Counted regardless of verify outcome — the bytes were spent
+            // on the wire either way.
+            if let Some(len) = check.wire_len() {
+                self.record_wire_bytes(&peer, len as u64, true);
+            }
+            if !check.is_valid() {
+                // Per-group HMAC failure for a topic we hold → time-boxed
+                // rejection with backoff (Rule 2.8 / N6).
+                self.reject_peer_for_group(&effective, peer);
+                return;
             }
             // HMAC verified — mark peer as a member of THIS group, and clear any
             // prior rejection backoff (it just proved the right key — recovery).
@@ -838,18 +847,21 @@ impl EngineRunner {
                 app_id: app_id.clone(),
                 hmac: None,
             };
-            if let Ok(bytes) = serde_json::to_vec(&verify_req) {
-                // Counted regardless of verify outcome — the bytes were spent
-                // on the wire either way.
-                self.record_wire_bytes(&peer, bytes.len() as u64, true);
-                if !gk.verify(&bytes, &tag) {
-                    tracing::debug!(
-                        peer = %peer,
-                        reason = "hmac_verify_failed",
-                        "rejecting identity announce with invalid HMAC"
-                    );
-                    return;
-                }
+            // Fail closed: a message that can't be re-serialized is dropped
+            // exactly like one whose tag doesn't verify (#129).
+            let check = gk.verify_message(&verify_req, &tag);
+            // Counted regardless of verify outcome — the bytes were spent
+            // on the wire either way.
+            if let Some(len) = check.wire_len() {
+                self.record_wire_bytes(&peer, len as u64, true);
+            }
+            if !check.is_valid() {
+                tracing::debug!(
+                    peer = %peer,
+                    reason = "hmac_verify_failed",
+                    "rejecting identity announce with invalid HMAC"
+                );
+                return;
             }
         }
 
@@ -1045,14 +1057,17 @@ impl EngineRunner {
                 topic: peer_topic.clone(),
                 hmac: None,
             };
-            if let Ok(bytes) = serde_json::to_vec(&verify_req) {
-                // Counted regardless of verify outcome — the bytes were
-                // spent on the wire either way.
-                self.record_wire_bytes(&peer, bytes.len() as u64, true);
-                if !gk.verify(&bytes, &tag) {
-                    self.reject_peer_for_group(&effective, peer);
-                    return;
-                }
+            // Fail closed: a message that can't be re-serialized is dropped
+            // exactly like one whose tag doesn't verify (#129).
+            let check = gk.verify_message(&verify_req, &tag);
+            // Counted regardless of verify outcome — the bytes were
+            // spent on the wire either way.
+            if let Some(len) = check.wire_len() {
+                self.record_wire_bytes(&peer, len as u64, true);
+            }
+            if !check.is_valid() {
+                self.reject_peer_for_group(&effective, peer);
+                return;
             }
         }
 
@@ -1146,19 +1161,22 @@ impl EngineRunner {
                 topic: peer_topic.clone(),
                 hmac: None,
             };
-            if let Ok(bytes) = serde_json::to_vec(&verify_resp) {
-                // Counted regardless of verify outcome — the bytes were
-                // spent on the wire either way.
-                self.record_wire_bytes(&peer, bytes.len() as u64, true);
-                if !gk.verify(&bytes, &tag) {
-                    tracing::debug!(
-                        peer = %peer,
-                        topic = %short_topic(&effective),
-                        reason = "hmac_verify_failed",
-                        "rejecting reconcile result with invalid HMAC"
-                    );
-                    return;
-                }
+            // Fail closed: a message that can't be re-serialized is dropped
+            // exactly like one whose tag doesn't verify (#129).
+            let check = gk.verify_message(&verify_resp, &tag);
+            // Counted regardless of verify outcome — the bytes were
+            // spent on the wire either way.
+            if let Some(len) = check.wire_len() {
+                self.record_wire_bytes(&peer, len as u64, true);
+            }
+            if !check.is_valid() {
+                tracing::debug!(
+                    peer = %peer,
+                    topic = %short_topic(&effective),
+                    reason = "hmac_verify_failed",
+                    "rejecting reconcile result with invalid HMAC"
+                );
+                return;
             }
         }
 
@@ -1289,14 +1307,17 @@ impl EngineRunner {
                 topic: peer_topic.clone(),
                 hmac: None,
             };
-            if let Ok(bytes) = serde_json::to_vec(&verify_req) {
-                // Counted regardless of verify outcome — the bytes were
-                // spent on the wire either way.
-                self.record_wire_bytes(&peer, bytes.len() as u64, true);
-                if !gk.verify(&bytes, &tag) {
-                    self.reject_peer_for_group(&effective, peer);
-                    return;
-                }
+            // Fail closed: a message that can't be re-serialized is dropped
+            // exactly like one whose tag doesn't verify (#129).
+            let check = gk.verify_message(&verify_req, &tag);
+            // Counted regardless of verify outcome — the bytes were
+            // spent on the wire either way.
+            if let Some(len) = check.wire_len() {
+                self.record_wire_bytes(&peer, len as u64, true);
+            }
+            if !check.is_valid() {
+                self.reject_peer_for_group(&effective, peer);
+                return;
             }
         }
 
@@ -1408,19 +1429,22 @@ impl EngineRunner {
                 topic: peer_topic.clone(),
                 hmac: None,
             };
-            if let Ok(bytes) = serde_json::to_vec(&verify_resp) {
-                // Counted regardless of verify outcome — the bytes were
-                // spent on the wire either way.
-                self.record_wire_bytes(&peer, bytes.len() as u64, true);
-                if !gk.verify(&bytes, &tag) {
-                    tracing::debug!(
-                        peer = %peer,
-                        topic = %short_topic(&effective),
-                        reason = "hmac_verify_failed",
-                        "rejecting reconcile range result with invalid HMAC"
-                    );
-                    return;
-                }
+            // Fail closed: a message that can't be re-serialized is dropped
+            // exactly like one whose tag doesn't verify (#129).
+            let check = gk.verify_message(&verify_resp, &tag);
+            // Counted regardless of verify outcome — the bytes were
+            // spent on the wire either way.
+            if let Some(len) = check.wire_len() {
+                self.record_wire_bytes(&peer, len as u64, true);
+            }
+            if !check.is_valid() {
+                tracing::debug!(
+                    peer = %peer,
+                    topic = %short_topic(&effective),
+                    reason = "hmac_verify_failed",
+                    "rejecting reconcile range result with invalid HMAC"
+                );
+                return;
             }
         }
 
