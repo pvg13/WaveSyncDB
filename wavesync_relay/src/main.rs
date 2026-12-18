@@ -1,4 +1,5 @@
 mod mailbox_protocol;
+mod mailbox_service;
 mod mailbox_store;
 mod metrics;
 mod push_notifier;
@@ -23,10 +24,8 @@ use libp2p::{
 use libp2p_swarm_derive::NetworkBehaviour;
 use rand::rngs::OsRng;
 
-use mailbox_protocol::{
-    MAILBOX_PROTOCOL, MailboxCodec, MailboxErrorKind, MailboxRequest, MailboxResponse, b64,
-};
-use mailbox_store::{AppendError, MailboxLimits, MailboxStore};
+use mailbox_protocol::{MAILBOX_PROTOCOL, MailboxCodec, MailboxResponse};
+use mailbox_store::{MailboxLimits, MailboxStore};
 use metrics::{CircuitLedger, RelayMetrics, ReservationOutcome};
 use push_protocol::{PUSH_PROTOCOL, PushCodec, PushRequest, PushResponse};
 use push_sender::{ApnsConfig, FcmConfig, PushSender};
@@ -269,6 +268,14 @@ struct Cli {
     /// least MAILBOX_MAX_ENTRY_BYTES if set lower.
     #[arg(long, env = "MAILBOX_APPEND_BYTES_BURST", default_value_t = 128 * 1024 * 1024)]
     mailbox_append_bytes_burst: u64,
+
+    /// Per-peer mailbox Fetch rate limit, fetches per minute (default: 120,
+    /// burst = one minute's worth). A client drains a backlog one page
+    /// (<= 256 entries / 4 MiB) per request, so 120 covers draining several
+    /// groups' full topics in one go; a refused page is retried on the
+    /// client's next drain trigger. Shares the per-IP keying below.
+    #[arg(long, env = "MAILBOX_FETCHES_PER_MIN", default_value_t = 120)]
+    mailbox_fetches_per_min: u32,
 
     /// Requests from one public source IP (IPv6: one /64) share a mailbox
     /// budget of this many times the per-peer one, so minting fresh PeerIds
@@ -960,6 +967,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             per_min: cli.mailbox_append_bytes_per_min as f64,
             burst: mailbox_append_bytes_burst as f64,
         },
+        fetches: rate_limit::RateBudget::per_min(cli.mailbox_fetches_per_min as f64),
         ip_multiplier: cli.mailbox_ip_budget_multiplier,
         max_keys: rate_limit::MAX_TRACKED_KEYS,
     });
@@ -971,6 +979,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // topic -> peers) since rendezvous namespaces are a different membership
     // source than `AnnouncePresence`.
     let mut rendezvous_topics: HashMap<libp2p::PeerId, HashSet<String>> = HashMap::new();
+
+    // Mailbox store work runs off the event loop (#125); results return
+    // through this channel together with the libp2p response channel.
+    let (mailbox_results_tx, mut mailbox_results) = tokio::sync::mpsc::unbounded_channel::<(
+        request_response::ResponseChannel<MailboxResponse>,
+        MailboxResponse,
+    )>();
+    let mailbox_workers = mailbox.clone().map(|store| {
+        mailbox_service::MailboxWorkers::spawn(store, relay_metrics.clone(), mailbox_results_tx)
+    });
 
     // Leak guard for `circuit_ledger`'s in-flight circuit tracking: a missed
     // `CircuitClosed` (relay bug, or a circuit that predates this process)
@@ -994,6 +1012,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let event = tokio::select! {
             event = swarm.select_next_some() => event,
+            Some((channel, response)) = mailbox_results.recv() => {
+                // A mailbox worker finished; answer from the loop, the only
+                // place that can touch the swarm.
+                if let Err(resp) = swarm.behaviour_mut().mailbox.send_response(channel, response) {
+                    tracing::debug!("Mailbox response not delivered (peer gone?): {:?}", resp);
+                }
+                continue;
+            }
             _ = sweep_interval.tick() => {
                 circuit_ledger.sweep(Instant::now(), sweep_max_age);
                 mailbox_gate.gc(Instant::now());
@@ -1391,24 +1417,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..
                 },
             )) => {
-                // Awaited inline like handle_push_request: an append is one
-                // IMMEDIATE transaction whose FULL-sync commit costs
-                // single-digit milliseconds — acceptable in the event loop
-                // for v1 (offloading via a response-channel task is the
-                // noted future optimization if append volume demands it).
-                let response = handle_mailbox_request(
-                    &mailbox,
+                // Admission (enabled? rate budget?) is synchronous and cheap;
+                // store I/O runs on the mailbox workers, whose answers come
+                // back through `mailbox_results` (#125) — never awaited here.
+                let admitted = mailbox_service::admit(
                     request,
-                    &peer,
+                    mailbox_workers.is_some(),
+                    peer,
                     connection_id,
                     &mut mailbox_gate,
                     &relay_metrics,
-                )
-                .await;
-                if let Err(resp) = swarm
-                    .behaviour_mut()
-                    .mailbox
-                    .send_response(channel, response)
+                    Instant::now(),
+                );
+                let immediate = match (admitted, &mailbox_workers) {
+                    (Ok(job), Some(workers)) => workers.submit(channel, job).err(),
+                    (Err(response), _) => Some((channel, response)),
+                    (Ok(_), None) => {
+                        unreachable!("admit refuses jobs when the mailbox is disabled")
+                    }
+                };
+                if let Some((channel, response)) = immediate
+                    && let Err(resp) = swarm
+                        .behaviour_mut()
+                        .mailbox
+                        .send_response(channel, response)
                 {
                     tracing::error!("Failed to send mailbox response: {:?}", resp);
                 }
@@ -1497,150 +1529,11 @@ fn topics_for_peer(
 }
 
 /// Wall-clock unix seconds, for mailbox `received_at` stamps and TTL math.
-fn unix_now_secs() -> i64 {
+pub(crate) fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// Serve one mailbox request. The relay treats topics as opaque strings and
-/// payloads as opaque blobs — it cannot verify group membership (it holds no
-/// group key) and never inspects entry contents. Authorization is quota-
-/// shaped, not identity-shaped: a non-member who learns a derived topic can
-/// at worst burn bounded storage (its garbage fails AEAD client-side), and
-/// computing a valid derived topic requires the group key in the first place.
-async fn handle_mailbox_request(
-    mailbox: &Option<Arc<MailboxStore>>,
-    request: MailboxRequest,
-    peer: &libp2p::PeerId,
-    connection_id: libp2p::swarm::ConnectionId,
-    gate: &mut rate_limit::MailboxGate,
-    relay_metrics: &RelayMetrics,
-) -> MailboxResponse {
-    let Some(store) = mailbox else {
-        return MailboxResponse::Error {
-            kind: MailboxErrorKind::Disabled,
-            message: "mailbox not configured on this relay".into(),
-        };
-    };
-
-    match request {
-        MailboxRequest::Append {
-            topic,
-            nonce,
-            ciphertext,
-        } => {
-            // Charged on the base64 length (decoded size, to within two
-            // bytes) so the decision needs no decode.
-            let bytes = ((nonce.len() + ciphertext.len()) * 3 / 4) as u64;
-            if !gate.admit_append(*peer, connection_id, bytes, Instant::now()) {
-                relay_metrics.mailbox_append(&topic, "rate_limited", 0, 0);
-                return MailboxResponse::Error {
-                    kind: MailboxErrorKind::RateLimited,
-                    message: "append rate limit exceeded".into(),
-                };
-            }
-
-            let (Some(nonce), Some(ciphertext)) = (b64::decode(&nonce), b64::decode(&ciphertext))
-            else {
-                relay_metrics.mailbox_append(&topic, "error", 0, 0);
-                return MailboxResponse::Error {
-                    kind: MailboxErrorKind::Internal,
-                    message: "invalid base64 payload".into(),
-                };
-            };
-
-            match store
-                .append(&topic, &nonce, &ciphertext, unix_now_secs())
-                .await
-            {
-                Ok(appended) => {
-                    let bytes = (nonce.len() + ciphertext.len()) as u64;
-                    relay_metrics.mailbox_append(&topic, "ok", bytes, appended.evicted);
-                    if let Ok((entries, total)) = store.stats().await {
-                        relay_metrics.set_mailbox_stored(entries as i64, total as i64);
-                    }
-                    tracing::debug!(
-                        topic = %short_topic(&topic),
-                        seq = appended.seq,
-                        evicted = appended.evicted,
-                        "Mailbox: appended entry"
-                    );
-                    MailboxResponse::Appended {
-                        seq: appended.seq,
-                        epoch: appended.epoch,
-                    }
-                }
-                Err(AppendError::TooLarge) => {
-                    relay_metrics.mailbox_append(&topic, "too_large", 0, 0);
-                    MailboxResponse::Error {
-                        kind: MailboxErrorKind::TooLarge,
-                        message: "entry exceeds per-entry size cap".into(),
-                    }
-                }
-                Err(AppendError::QuotaExceeded) => {
-                    relay_metrics.mailbox_append(&topic, "quota_exceeded", 0, 0);
-                    MailboxResponse::Error {
-                        kind: MailboxErrorKind::QuotaExceeded,
-                        message: "mailbox storage quota exhausted".into(),
-                    }
-                }
-                Err(AppendError::Db(e)) => {
-                    relay_metrics.mailbox_append(&topic, "error", 0, 0);
-                    tracing::error!("Mailbox append failed: {e}");
-                    MailboxResponse::Error {
-                        kind: MailboxErrorKind::Internal,
-                        message: "storage failure".into(),
-                    }
-                }
-            }
-        }
-        MailboxRequest::Fetch {
-            topic,
-            after_seq,
-            max_entries,
-            max_bytes,
-        } => {
-            // Bound the page the caller can demand; the frame cap is 16 MiB.
-            let max_entries = max_entries.min(512);
-            let max_bytes = max_bytes.min(8 * 1024 * 1024);
-            match store.fetch(&topic, after_seq, max_entries, max_bytes).await {
-                Ok(fetched) => {
-                    relay_metrics.mailbox_fetch(&topic, fetched.entries.len() as u64);
-                    tracing::debug!(
-                        topic = %short_topic(&topic),
-                        after_seq,
-                        returned = fetched.entries.len(),
-                        truncated = fetched.truncated,
-                        "Mailbox: served fetch"
-                    );
-                    MailboxResponse::Entries {
-                        entries: fetched
-                            .entries
-                            .into_iter()
-                            .map(|e| mailbox_protocol::MailboxEntry {
-                                seq: e.seq,
-                                nonce: b64::encode(&e.nonce),
-                                ciphertext: b64::encode(&e.ciphertext),
-                            })
-                            .collect(),
-                        latest_seq: fetched.latest_seq,
-                        first_retained_seq: fetched.first_retained_seq,
-                        epoch: fetched.epoch,
-                        truncated: fetched.truncated,
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Mailbox fetch failed: {e}");
-                    MailboxResponse::Error {
-                        kind: MailboxErrorKind::Internal,
-                        message: "storage failure".into(),
-                    }
-                }
-            }
-        }
-    }
 }
 
 async fn handle_push_request(

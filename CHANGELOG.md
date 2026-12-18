@@ -25,6 +25,21 @@
   `MAILBOX_IP_BUDGET_MULTIPLIER` (default 4; 0 = PeerId only).
   `MAILBOX_MAX_ENTRY_BYTES` stays at 4 MiB: clients send whole changesets and
   whole rows, so a lower cap would reject entries accepted today.
+- **Mailbox Fetch is rate limited and no longer runs on the event loop;
+  metric topic labels are bounded (#125).** Fetch (up to 8 MiB read per
+  request) had no rate limit and, like Append, awaited SQLite inside the
+  relay's single swarm loop, so one client looping Fetch stalled
+  reservations, circuits, identify and rendezvous for everyone. Fetches now
+  spend a per-peer / per-IP budget (new `MAILBOX_FETCHES_PER_MIN`, default
+  120) and are refused with the existing `RateLimited` error; store work runs
+  on background workers (appends on one worker, in arrival order, so seq
+  assignment is unchanged) and answers flow back through a channel. A full
+  append queue answers `RateLimited` too. Metrics: each relay process now
+  labels at most 256 distinct topics, later ones fold into `topic="other"`
+  (rendezvous registrations, push notifies, mailbox fetches, circuits);
+  `relay_mailbox_appends_total` drops its `topic` label (outcome only, new
+  outcome `busy`); new counter `relay_mailbox_fetches_rate_limited_total`.
+  The Grafana dashboard is updated to match.
 
 ## v0.10.0 — 18/12/2026
 

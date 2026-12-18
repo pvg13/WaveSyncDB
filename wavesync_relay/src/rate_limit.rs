@@ -25,6 +25,8 @@
 //!   otherwise put every browser peer into one bucket.
 //! * **Bytes as well as count.** Appends spend from a count bucket and a
 //!   byte bucket; both must have room, and a denied request spends nothing.
+//! * **Fetch too (#125).** Fetches spend from their own count bucket under
+//!   the same keys — a Fetch can read up to 8 MiB, and it used to be free.
 //! * **Bounded.** At most `max_keys` entries. On overflow, refilled entries
 //!   are reclaimed first, then the entry with the most headroom (the least
 //!   throttled, i.e. the cheapest to forget) is dropped — never a throttled
@@ -73,6 +75,8 @@ pub struct GateConfig {
     pub appends: RateBudget,
     /// Append byte budget (decoded nonce + ciphertext) per peer.
     pub append_bytes: RateBudget,
+    /// Fetch count budget per peer.
+    pub fetches: RateBudget,
     /// A public source IP's budget is this multiple of the per-peer one.
     /// 0 disables IP keying.
     pub ip_multiplier: u32,
@@ -127,6 +131,7 @@ enum RateKey {
 struct KeyState {
     appends: TokenBucket,
     append_bytes: TokenBucket,
+    fetches: TokenBucket,
 }
 
 /// The budgets that apply to one key (the IP ones are scaled).
@@ -134,6 +139,7 @@ struct KeyState {
 struct Budgets {
     appends: RateBudget,
     append_bytes: RateBudget,
+    fetches: RateBudget,
 }
 
 impl KeyState {
@@ -141,22 +147,27 @@ impl KeyState {
         Self {
             appends: TokenBucket::new(b.appends, now),
             append_bytes: TokenBucket::new(b.append_bytes, now),
+            fetches: TokenBucket::new(b.fetches, now),
         }
     }
 
     fn refill(&mut self, b: Budgets, now: Instant) {
         self.appends.refill(b.appends, now);
         self.append_bytes.refill(b.append_bytes, now);
+        self.fetches.refill(b.fetches, now);
     }
 
     fn is_full(&self, b: Budgets) -> bool {
-        self.appends.is_full(b.appends) && self.append_bytes.is_full(b.append_bytes)
+        self.appends.is_full(b.appends)
+            && self.append_bytes.is_full(b.append_bytes)
+            && self.fetches.is_full(b.fetches)
     }
 
     fn fill(&self, b: Budgets) -> f64 {
         self.appends
             .fill(b.appends)
             .min(self.append_bytes.fill(b.append_bytes))
+            .min(self.fetches.fill(b.fetches))
     }
 }
 
@@ -168,6 +179,7 @@ fn budgets_for(cfg: &GateConfig, key: &RateKey) -> Budgets {
     Budgets {
         appends: cfg.appends.scaled(k),
         append_bytes: cfg.append_bytes.scaled(k),
+        fetches: cfg.fetches.scaled(k),
     }
 }
 
@@ -256,6 +268,21 @@ impl MailboxGate {
                 let s = self.keys.get_mut(k).expect("prepared above");
                 s.appends.tokens -= 1.0;
                 s.append_bytes.tokens -= bytes;
+            }
+        }
+        ok
+    }
+
+    /// Admit one Fetch from `peer` over `conn`.
+    /// Same keys and all-or-nothing rule as appends, own budget (#125).
+    pub fn admit_fetch(&mut self, peer: PeerId, conn: ConnectionId, now: Instant) -> bool {
+        let (keys, n) = self.keys_for(peer, conn);
+        let keys = &keys[..n];
+        self.prepare(keys, now);
+        let ok = keys.iter().all(|k| self.keys[k].fetches.tokens >= 1.0);
+        if ok {
+            for k in keys {
+                self.keys.get_mut(k).expect("prepared above").fetches.tokens -= 1.0;
             }
         }
         ok
@@ -363,6 +390,7 @@ mod tests {
                 per_min: 8.0 * MIB,
                 burst: 8.0 * MIB,
             },
+            fetches: RateBudget::per_min(5.0),
             ip_multiplier: 2,
             max_keys: 1000,
         }
@@ -516,5 +544,31 @@ mod tests {
             gate.admit_append(peer, conn, 1, now);
         }
         assert!(gate.tracked_keys() <= 50, "{}", gate.tracked_keys());
+    }
+
+    /// #125: Fetch is rate limited per peer (and per source IP), and that
+    /// state also survives a reconnect.
+    #[test]
+    fn fetch_is_rate_limited_across_reconnects() {
+        let mut gate = MailboxGate::new(cfg());
+        let now = Instant::now();
+        let peer = PeerId::random();
+        let conn = connect(&mut gate, peer, PUBLIC);
+        for _ in 0..5 {
+            assert!(gate.admit_fetch(peer, conn, now));
+        }
+        assert!(!gate.admit_fetch(peer, conn, now));
+        gate.on_connection_closed(conn, peer, 0);
+        let conn = connect(&mut gate, peer, PUBLIC);
+        assert!(!gate.admit_fetch(peer, conn, now));
+        // Fetch and append budgets are independent.
+        assert!(gate.admit_append(peer, conn, 1, now));
+        // A fresh PeerId from the same IP draws on the IP's (2x) budget.
+        let other = PeerId::random();
+        let conn = connect(&mut gate, other, PUBLIC);
+        let admitted = (0..10)
+            .filter(|_| gate.admit_fetch(other, conn, now))
+            .count();
+        assert_eq!(admitted, 5, "IP budget 10, 5 already spent");
     }
 }

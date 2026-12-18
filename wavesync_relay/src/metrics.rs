@@ -4,7 +4,11 @@
 //! surfaced by libp2p (the relay counts them internally only to enforce
 //! limits), so duration is the exact meterable quantity; global bytes come
 //! from the bandwidth transport metrics. Label discipline: never PeerId
-//! (unbounded cardinality); topics use the short 12-char prefix.
+//! (unbounded cardinality); topics use the short 12-char prefix AND go
+//! through [`TopicLabels`], which admits at most [`MAX_TOPIC_LABELS`]
+//! distinct values per owner and folds the rest into `"other"` — any client
+//! can mint topic strings, so per-topic series were an unbounded memory and
+//! scrape-size leak (#125).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicU64;
@@ -31,6 +35,54 @@ fn short(s: &str) -> String {
     match s.strip_prefix("wavesync-") {
         Some(hex) if hex.len() > 10 => format!("wavesync-{}…", &hex[..10]),
         _ => s.to_string(),
+    }
+}
+
+/// Most distinct topic label values one metrics owner ([`RelayMetrics`],
+/// [`CircuitLedger`]) will ever emit; later topics share
+/// [`OTHER_TOPIC_LABEL`].
+pub const MAX_TOPIC_LABELS: usize = 256;
+/// Label for every topic past the [`MAX_TOPIC_LABELS`] budget.
+pub const OTHER_TOPIC_LABEL: &str = "other";
+/// Label for circuits with no attributable topic. Fixed, never counted
+/// against the budget.
+const UNKNOWN_TOPIC_LABEL: &str = "unknown";
+
+/// Bounded topic → label mapping. First come, first labelled: a topic keeps
+/// the label it got for the life of the process (so established groups keep
+/// their per-topic series), and once [`MAX_TOPIC_LABELS`] distinct labels
+/// exist, every new topic maps to [`OTHER_TOPIC_LABEL`]. Prometheus series
+/// are never deleted, so the cap is what bounds relay memory and scrape
+/// size, whatever topic strings clients send.
+pub struct TopicLabels {
+    seen: std::sync::Mutex<HashSet<String>>,
+    cap: usize,
+}
+
+impl TopicLabels {
+    fn new(cap: usize) -> Self {
+        Self {
+            seen: std::sync::Mutex::new(HashSet::new()),
+            cap,
+        }
+    }
+
+    /// The label to record `topic` under (`topic` may be raw or already
+    /// shortened — `short` is idempotent).
+    fn label(&self, topic: &str) -> String {
+        let short = short(topic);
+        if short == UNKNOWN_TOPIC_LABEL || short == OTHER_TOPIC_LABEL {
+            return short;
+        }
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&short) {
+            return short;
+        }
+        if seen.len() < self.cap {
+            seen.insert(short.clone());
+            return short;
+        }
+        OTHER_TOPIC_LABEL.to_string()
     }
 }
 
@@ -93,14 +145,16 @@ pub struct RelayMetrics {
     push_notifies_total: Family<TopicLabel, Counter<u64>>,
     pushes_sent_total: Family<PushLabel, Counter<u64>>,
     registered_tokens: Gauge<i64>,
-    mailbox_appends_total: Family<TopicOutcomeLabel, Counter<u64>>,
+    mailbox_appends_total: Family<OutcomeLabel, Counter<u64>>,
     mailbox_append_bytes_total: Counter<u64>,
     mailbox_fetches_total: Family<TopicLabel, Counter<u64>>,
     mailbox_fetched_entries_total: Counter<u64>,
+    mailbox_fetches_rate_limited_total: Counter<u64>,
     mailbox_evictions_total: Counter<u64>,
     mailbox_gc_purged_total: Counter<u64>,
     mailbox_stored_entries: Gauge<i64>,
     mailbox_stored_bytes: Gauge<i64>,
+    topic_labels: std::sync::Arc<TopicLabels>,
 }
 
 impl RelayMetrics {
@@ -140,12 +194,8 @@ impl RelayMetrics {
             active_reservations.clone(),
         );
 
-        // Topic labels below are bounded by `short()` to a fixed-width
-        // prefix, but on a relay serving many independent groups the
-        // cardinality still grows with the number of distinct groups seen.
-        // If that ever becomes a problem on a public relay, a future
-        // `--metrics-topic-labels=off` flag could degrade these families to
-        // a single unlabeled total instead of dropping them outright.
+        // Topic labels below go through `TopicLabels`: at most
+        // MAX_TOPIC_LABELS distinct values, the rest fold into "other".
         let rendezvous_registrations_total = Family::<TopicLabel, Counter<u64>>::default();
         registry.register(
             "relay_rendezvous_registrations",
@@ -181,10 +231,12 @@ impl RelayMetrics {
             registered_tokens.clone(),
         );
 
-        let mailbox_appends_total = Family::<TopicOutcomeLabel, Counter<u64>>::default();
+        // Outcome only — no topic label. Appends (including rejected ones)
+        // accept any topic string from any client.
+        let mailbox_appends_total = Family::<OutcomeLabel, Counter<u64>>::default();
         registry.register(
             "relay_mailbox_appends",
-            "Mailbox append requests, by topic and outcome",
+            "Mailbox append requests, by outcome",
             mailbox_appends_total.clone(),
         );
 
@@ -209,10 +261,17 @@ impl RelayMetrics {
             mailbox_fetched_entries_total.clone(),
         );
 
+        let mailbox_fetches_rate_limited_total = Counter::<u64>::default();
+        registry.register(
+            "relay_mailbox_fetches_rate_limited",
+            "Mailbox fetch requests refused by the per-peer / per-IP rate limit",
+            mailbox_fetches_rate_limited_total.clone(),
+        );
+
         let mailbox_evictions_total = Counter::<u64>::default();
         registry.register(
             "relay_mailbox_evictions",
-            "Mailbox entries evicted by per-topic quota caps",
+            "Mailbox entries evicted by the per-topic and global quota caps",
             mailbox_evictions_total.clone(),
         );
 
@@ -251,10 +310,12 @@ impl RelayMetrics {
             mailbox_append_bytes_total,
             mailbox_fetches_total,
             mailbox_fetched_entries_total,
+            mailbox_fetches_rate_limited_total,
             mailbox_evictions_total,
             mailbox_gc_purged_total,
             mailbox_stored_entries,
             mailbox_stored_bytes,
+            topic_labels: std::sync::Arc::new(TopicLabels::new(MAX_TOPIC_LABELS)),
         }
     }
 
@@ -287,7 +348,7 @@ impl RelayMetrics {
     pub fn rendezvous_registered(&self, topic: &str) {
         self.rendezvous_registrations_total
             .get_or_create(&TopicLabel {
-                topic: short(topic),
+                topic: self.topic_labels.label(topic),
             })
             .inc();
     }
@@ -299,7 +360,7 @@ impl RelayMetrics {
     pub fn push_notify(&self, topic: &str) {
         self.push_notifies_total
             .get_or_create(&TopicLabel {
-                topic: short(topic),
+                topic: self.topic_labels.label(topic),
             })
             .inc();
     }
@@ -318,12 +379,11 @@ impl RelayMetrics {
     }
 
     /// One append attempt. `outcome` is a fixed small set ("ok",
-    /// "too_large", "quota_exceeded", "rate_limited", "error");
+    /// "too_large", "quota_exceeded", "rate_limited", "busy", "error");
     /// `bytes`/`evicted` only count on success.
-    pub fn mailbox_append(&self, topic: &str, outcome: &str, bytes: u64, evicted: u64) {
+    pub fn mailbox_append(&self, outcome: &str, bytes: u64, evicted: u64) {
         self.mailbox_appends_total
-            .get_or_create(&TopicOutcomeLabel {
-                topic: short(topic),
+            .get_or_create(&OutcomeLabel {
                 outcome: outcome.to_string(),
             })
             .inc();
@@ -338,12 +398,16 @@ impl RelayMetrics {
     pub fn mailbox_fetch(&self, topic: &str, entries: u64) {
         self.mailbox_fetches_total
             .get_or_create(&TopicLabel {
-                topic: short(topic),
+                topic: self.topic_labels.label(topic),
             })
             .inc();
         if entries > 0 {
             self.mailbox_fetched_entries_total.inc_by(entries);
         }
+    }
+
+    pub fn mailbox_fetch_rate_limited(&self) {
+        self.mailbox_fetches_rate_limited_total.inc();
     }
 
     pub fn mailbox_gc_purged(&self, purged: u64) {
@@ -396,6 +460,7 @@ pub struct CircuitLedger {
     // as the deterministic fair approximation when the real identity is
     // unknowable from the event alone.
     active: HashMap<(PeerId, PeerId), VecDeque<(Instant, String)>>,
+    topic_labels: TopicLabels,
 }
 
 impl CircuitLedger {
@@ -448,6 +513,7 @@ impl CircuitLedger {
             circuit_seconds_total,
             active_circuits,
             active: HashMap::new(),
+            topic_labels: TopicLabels::new(MAX_TOPIC_LABELS),
         }
     }
 
@@ -458,7 +524,9 @@ impl CircuitLedger {
         now: Instant,
         topics_of: &dyn Fn(&PeerId) -> Vec<String>,
     ) {
-        let topic = attribute_topic(&src, &dst, topics_of);
+        let topic = self
+            .topic_labels
+            .label(&attribute_topic(&src, &dst, topics_of));
         self.circuits_opened_total
             .get_or_create(&TopicLabel {
                 topic: topic.clone(),
@@ -898,6 +966,96 @@ mod tests {
         assert!(
             !text.contains("_total_total"),
             "doubled _total suffix:\n{text}"
+        );
+    }
+
+    /// Distinct `topic="…"` label values in a rendered registry.
+    fn distinct_topic_labels(text: &str) -> HashSet<String> {
+        text.split("topic=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap().to_string())
+            .collect()
+    }
+
+    fn random_topic() -> String {
+        format!(
+            "wavesync2-{:032x}{:032x}",
+            rand::random::<u128>(),
+            rand::random::<u128>()
+        )
+    }
+
+    /// #125: an anonymous client can mint any number of topic strings;
+    /// every topic-labeled family must stay bounded however many it sees.
+    #[test]
+    fn topic_label_cardinality_is_bounded() {
+        let mut reg = prometheus_client::registry::Registry::default();
+        let m = RelayMetrics::new(&mut reg);
+        for _ in 0..10_000 {
+            let t = random_topic();
+            m.rendezvous_registered(&t);
+            m.push_notify(&t);
+            m.mailbox_fetch(&t, 1);
+            m.mailbox_append("rate_limited", 0, 0);
+            m.mailbox_append("ok", 10, 0);
+        }
+        // Unprefixed junk is the same story.
+        for i in 0..1_000 {
+            m.rendezvous_registered(&format!("junk-{i}"));
+        }
+        let text = registry_text(&reg);
+        let labels = distinct_topic_labels(&text);
+        assert!(
+            labels.len() <= MAX_TOPIC_LABELS + 1,
+            "{} distinct topic labels",
+            labels.len()
+        );
+        assert!(labels.contains(OTHER_TOPIC_LABEL));
+        // Append totals carry no topic at all (outcome only).
+        assert!(text.contains("\nrelay_mailbox_appends_total{outcome=\"rate_limited\"} 10000"));
+    }
+
+    /// Same bound for circuit attribution, whose topics come from rendezvous
+    /// / presence membership that any client can claim.
+    #[test]
+    fn circuit_topic_label_cardinality_is_bounded() {
+        let mut reg = prometheus_client::registry::Registry::default();
+        let mut ledger = CircuitLedger::new(&mut reg);
+        let t0 = Instant::now();
+        for _ in 0..10_000 {
+            let (a, b) = (PeerId::random(), PeerId::random());
+            let topic = random_topic();
+            let map: [(&PeerId, &[&str]); 2] = [(&a, &[topic.as_str()]), (&b, &[topic.as_str()])];
+            ledger.open(a, b, t0, &topics(&map));
+            ledger.close(a, b, t0 + Duration::from_secs(1), true);
+        }
+        let labels = distinct_topic_labels(&registry_text(&reg));
+        assert!(
+            labels.len() <= MAX_TOPIC_LABELS + 1,
+            "{} distinct topic labels",
+            labels.len()
+        );
+    }
+
+    /// Topics seen before the cap keep their own label afterwards (the
+    /// dashboard's per-topic panels stay meaningful for established groups).
+    #[test]
+    fn early_topics_keep_their_label() {
+        let mut reg = prometheus_client::registry::Registry::default();
+        let m = RelayMetrics::new(&mut reg);
+        let early = format!("wavesync2-{}", "e".repeat(64));
+        m.push_notify(&early);
+        for _ in 0..1_000 {
+            m.push_notify(&random_topic());
+        }
+        m.push_notify(&early);
+        let text = registry_text(&reg);
+        assert!(
+            text.contains(&format!(
+                "\nrelay_push_notifies_total{{topic=\"{}\"}} 2",
+                short(&early)
+            )),
+            "{text}"
         );
     }
 
