@@ -4,6 +4,18 @@
 
 ### Fixed
 
+- **Honest peers are no longer rejected for some REAL (float) values
+  (#121).** A receiver checks a message's HMAC by re-serializing the message
+  it parsed. serde_json's default float parser can land one ULP off (e.g.
+  `906.7979265841685` parsed as `…684`), so the re-serialized bytes differed
+  from what the sender signed: a push put the sender into rejection backoff,
+  and a catch-up response carrying the value was dropped every round. Floats
+  are now parsed exactly (serde_json `float_roundtrip`), so verification
+  sees the signed bytes again. No wire change, and the fix is on the
+  receiving side: upgraded peers accept these values from 0.10.0 senders
+  too, while a not-yet-upgraded receiver keeps rejecting them until it is
+  upgraded.
+
 - **A push no longer moves the browser engine's catch-up cursor past
   changes it hasn't seen (#122).** Every incoming push set the sender's
   catch-up cursor to the push's version. The sender's earlier versions can

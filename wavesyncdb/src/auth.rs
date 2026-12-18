@@ -384,4 +384,225 @@ mod tests {
         assert!(t1.starts_with("wavesync2-"));
         assert!(t2.starts_with("wavesync2-"));
     }
+
+    /// f64 values whose JSON text does NOT survive a parse→print round trip
+    /// through serde_json's default (fast, ≤1 ULP off) float parser. Found by
+    /// a fixed-seed xorshift64* sweep of 100k values (half decimals in
+    /// [0, 1e4), half raw bit patterns): 18,776 failed before exact parsing
+    /// was enabled — ~8% of the "ordinary" decimals, ~30% of raw patterns.
+    /// Stored as bit patterns so the test does not itself depend on parsing.
+    pub(crate) const HARD_F64_BITS: &[u64] = &[
+        0x408c566227553ce7, // 906.7979265841685 (the #121 report)
+        0x40955a0fca3151a4, // 1366.5154197412567
+        0x40955c8377f69d6e, // 1367.1283873113239
+        0x409e713593620ba6, // 1948.3023200339899
+        0x40c30d8fbb82cd94, // 9755.122909880047
+        0x407787d55138f330, // 376.48957941289973
+        0x40c1fbf296d977c3, // 9207.895228560903
+        0x40c27aadd189e64d, // 9461.357957112743
+        0x40c206cfc7442de9, // 9229.623268625657
+        0x40c368056f4ae0e0, // 9936.042458877375
+        0x4098c9a05894065e, // 1586.4065878991019
+        0x406c0b91e37a2491, // 224.36155866485618
+        0x40c297d722c5752b, // 9519.680748636447
+        0x408c7f80cea29b68, // 911.9378941253353
+        0x409cfb385cc3e7d9, // 1854.8050413713702
+        0x40c227a4a8626933, // 9295.286388684623
+        0x40acc46dee6d4db2, // 3682.2147096783965
+        0x3c9ae8905bd77ae6, // 9.335744933994957e-17
+        0xac76aeb5a047dbc6, // -1.6990709035471285e-94
+        0x6786d31b243ac0a4, // 5.084767197776064e+190
+        0xe2c9ab92ef636718, // -7.568625859645095e+167
+        0x88048db0941040fb, // -4.86316685362126e-270
+        0x8e8c2e8e1c50c30a, // -1.352455665809795e-238
+        0x1d9cd265caf9aaae, // 4.887699450767311e-166
+        0x0f7a4199ab0018f9, // 4.128916481009046e-234
+        0x047e5413ef331597, // 4.9793661468752357e-287
+        0xf2a4cdf6b08ccfac, // -1.7756801181717152e+244
+        0x0f3d9de53f6ef4b2, // 2.9108593979880105e-235
+        0x090c066ce32f7b0f, // 4.3457124274385074e-265
+        0xb669f0d1dedd2e28, // -1.4199479060737825e-46
+        0x0909942274b9b172, // 3.9663538924842084e-265
+        0x368bb671fcd0dcab, // 6.067770540502407e-46
+        0xa06ea8985c782934, // -1.8292967803677796e-152
+    ];
+
+    fn hard_changes() -> Vec<crate::messages::ColumnChange> {
+        use crate::messages::{ColumnChange, NodeId};
+        HARD_F64_BITS
+            .iter()
+            .enumerate()
+            .map(|(i, bits)| ColumnChange {
+                table: "readings".into(),
+                pk: format!("r{i}").as_str().into(),
+                cid: "value".into(),
+                val: Some(serde_json::Value::from(f64::from_bits(*bits))),
+                site_id: NodeId([7u8; 16]),
+                col_version: 1,
+                cl: 1,
+                seq: i as u32,
+                db_version: 3,
+                deleted_ts: None,
+            })
+            .collect()
+    }
+
+    /// #121: a receiver re-serializes the PARSED message to verify the MAC.
+    /// Every hard value must verify — both on the real-time push path and on
+    /// the catch-up `ChangesetResponse` path — exactly as an honest sender
+    /// signed it, and the parsed f64 must be bit-identical to what was sent.
+    #[test]
+    fn hmac_verifies_after_wire_roundtrip_of_hard_f64_values() {
+        use crate::messages::{NodeId, SyncChangeset};
+        use crate::protocol::{SyncRequest, SyncResponse};
+        let gk = GroupKey::from_raw([42u8; 32]);
+        let mut failed = Vec::new();
+
+        for change in hard_changes() {
+            let sent_bits = change
+                .val
+                .as_ref()
+                .and_then(|v| v.as_f64())
+                .unwrap()
+                .to_bits();
+            // ── Push (real-time fan-out) ──
+            let changeset = SyncChangeset {
+                site_id: NodeId([7u8; 16]),
+                db_version: 3,
+                changes: vec![change.clone()],
+            };
+            let unsigned = SyncRequest::Push {
+                changeset,
+                topic: "t".into(),
+                hmac: None,
+            };
+            let tag = gk.mac(&serde_json::to_vec(&unsigned).unwrap());
+            let SyncRequest::Push {
+                changeset, topic, ..
+            } = unsigned
+            else {
+                unreachable!()
+            };
+            let wire = serde_json::to_vec(&SyncRequest::Push {
+                changeset,
+                topic,
+                hmac: Some(tag),
+            })
+            .unwrap();
+            let SyncRequest::Push {
+                changeset, topic, ..
+            } = serde_json::from_slice::<SyncRequest>(&wire).unwrap()
+            else {
+                panic!("decoded a different variant")
+            };
+            let got_bits = changeset.changes[0]
+                .val
+                .as_ref()
+                .and_then(|v| v.as_f64())
+                .unwrap()
+                .to_bits();
+            let push_ok = gk
+                .verify_message(
+                    &SyncRequest::Push {
+                        changeset,
+                        topic,
+                        hmac: None,
+                    },
+                    &tag,
+                )
+                .is_valid();
+
+            // ── ChangesetResponse (catch-up) ──
+            let resp = |hmac| SyncResponse::ChangesetResponse {
+                changes: vec![change.clone()],
+                my_db_version: 3,
+                your_last_db_version: 0,
+                site_id: NodeId([7u8; 16]),
+                topic: "t".into(),
+                hmac,
+            };
+            let rtag = gk.mac(&serde_json::to_vec(&resp(None)).unwrap());
+            let rwire = serde_json::to_vec(&resp(Some(rtag))).unwrap();
+            let SyncResponse::ChangesetResponse {
+                changes,
+                my_db_version,
+                your_last_db_version,
+                site_id,
+                topic,
+                ..
+            } = serde_json::from_slice::<SyncResponse>(&rwire).unwrap()
+            else {
+                panic!("decoded a different variant")
+            };
+            let resp_ok = gk
+                .verify_message(
+                    &SyncResponse::ChangesetResponse {
+                        changes,
+                        my_db_version,
+                        your_last_db_version,
+                        site_id,
+                        topic,
+                        hmac: None,
+                    },
+                    &rtag,
+                )
+                .is_valid();
+
+            if got_bits != sent_bits || !push_ok || !resp_ok {
+                failed.push((f64::from_bits(sent_bits), push_ok, resp_ok));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} of {} hard f64 values failed the wire round trip / MAC verify \
+             (value, push_ok, response_ok): {failed:?}",
+            failed.len(),
+            HARD_F64_BITS.len()
+        );
+    }
+
+    /// Re-serialization stability for the other value shapes a cell can
+    /// carry (#121 audit): signed zero, integer extremes (u64 above i64::MAX
+    /// and i64::MIN take different `Number` representations), and strings
+    /// needing escapes. Each must survive the wire round trip unchanged.
+    #[test]
+    fn hmac_verifies_for_other_cell_value_shapes() {
+        use crate::messages::{NodeId, SyncChangeset};
+        use crate::protocol::SyncRequest;
+        let gk = GroupKey::from_raw([43u8; 32]);
+        let values = vec![
+            serde_json::json!(-0.0),
+            serde_json::json!(0.0),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(i64::MIN),
+            serde_json::json!(i64::MAX as u64 + 1),
+            serde_json::json!(1e300),
+            serde_json::json!(f64::MIN_POSITIVE),
+            serde_json::json!(5e-324),
+            serde_json::json!(
+                "quote\" back\\ ctl\u{1} tab\t nl\n uni ü 日本 \u{1F600} del\u{7f} ls\u{2028}"
+            ),
+            serde_json::Value::Null,
+        ];
+        for v in values {
+            let mut change = hard_changes().remove(0);
+            change.val = Some(v.clone());
+            let unsigned = SyncRequest::Push {
+                changeset: SyncChangeset {
+                    site_id: NodeId([7u8; 16]),
+                    db_version: 3,
+                    changes: vec![change],
+                },
+                topic: "t".into(),
+                hmac: None,
+            };
+            let bytes = serde_json::to_vec(&unsigned).unwrap();
+            let tag = gk.mac(&bytes);
+            let parsed: SyncRequest = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                gk.verify_message(&parsed, &tag).is_valid(),
+                "value {v} did not re-serialize to the MAC'd bytes"
+            );
+        }
+    }
 }

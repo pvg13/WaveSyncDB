@@ -22,7 +22,11 @@ futures = "0.3"
 # target-gated `log` dependency below) keep working with zero changes.
 tracing = { version = "0.1", features = ["log"] }
 thiserror = { workspace = true }
-serde_json = "1.0"
+# `float_roundtrip`: parse floats exactly (no ULP drift). Receivers verify a
+# message MAC by re-serializing the parsed struct, so a REAL value parsed one
+# ULP off re-prints different digits and an honest peer fails verification
+# (#121). Untargeted on purpose: native and wasm must parse identically.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 inventory = { workspace = true }
 blake3 = "1"
 async-trait = "0.1"

@@ -1166,3 +1166,94 @@ fn push_advances_cursor_only_when_directly_following() {
     assert!(!push_advances_cursor(0, 1));
     assert!(!push_advances_cursor(u64::MAX, 0));
 }
+
+/// #121: a web peer stores REAL cells as full-precision f64 (no SQLite
+/// 15-digit rendering), so its changesets carry shortest-round-trip digits
+/// such as `906.7979265841685` — the value from the original report. The
+/// receiver verifies the MAC by re-serializing the PARSED message; it must
+/// recover the exact f64 or the honest web peer gets rejected. Checked both
+/// the way the web engine verifies (`verify` over `to_vec`) and the way the
+/// native engine does (`verify_message`).
+#[tokio::test]
+async fn web_real_values_survive_hmac_wire_roundtrip() {
+    use wavesyncdb::GroupKey;
+    use wavesyncdb::protocol::SyncRequest;
+
+    let hard = [
+        906.7979265841685,
+        1366.5154197412567,
+        1948.3023200339899,
+        9755.122909880047,
+        376.48957941289973,
+        f64::from_bits(0x3c9ae8905bd77ae6), // 9.335744933994957e-17
+        f64::from_bits(0x6786d31b243ac0a4), // 5.084767197776064e+190
+    ];
+    let store = MemoryStore::new();
+    let mut changes = Vec::new();
+    for (i, v) in hard.iter().enumerate() {
+        changes.extend(
+            submit_local_write_core(
+                &store,
+                &WebSyncConfig::default(),
+                &SITE_A,
+                "readings",
+                &format!("r{i}"),
+                vec![("value".into(), serde_json::json!(v))],
+                i as u64 + 1,
+                web_common::test_now(),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let gk = GroupKey::from_raw([9u8; 32]);
+    let unsigned = SyncRequest::Push {
+        changeset: SyncChangeset {
+            site_id: SITE_A,
+            db_version: hard.len() as u64,
+            changes,
+        },
+        topic: "t".into(),
+        hmac: None,
+    };
+    let tag = gk.mac(&serde_json::to_vec(&unsigned).unwrap());
+    let SyncRequest::Push {
+        changeset, topic, ..
+    } = unsigned
+    else {
+        unreachable!()
+    };
+    let wire = serde_json::to_vec(&SyncRequest::Push {
+        changeset,
+        topic,
+        hmac: Some(tag),
+    })
+    .unwrap();
+
+    let SyncRequest::Push {
+        changeset, topic, ..
+    } = serde_json::from_slice::<SyncRequest>(&wire).unwrap()
+    else {
+        panic!("decoded a different variant")
+    };
+    for (c, v) in changeset.changes.iter().zip(hard.iter()) {
+        assert_eq!(
+            c.val.as_ref().and_then(|x| x.as_f64()).map(f64::to_bits),
+            Some(v.to_bits()),
+            "parsed REAL drifted from what the web peer sent"
+        );
+    }
+    let verify = SyncRequest::Push {
+        changeset,
+        topic,
+        hmac: None,
+    };
+    assert!(
+        gk.verify(&serde_json::to_vec(&verify).unwrap(), &tag),
+        "web-engine style verify rejected an honest web peer's REAL values"
+    );
+    assert!(
+        gk.verify_message(&verify, &tag).is_valid(),
+        "native-engine style verify rejected an honest web peer's REAL values"
+    );
+}

@@ -3487,3 +3487,197 @@ async fn test_128_delete_reinsert_in_one_drain_via_version_vector() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// #121: HMAC verification must survive REAL (f64) column values.
+//
+// The receiver verifies a message's MAC by re-serializing the parsed struct.
+// serde_json's default float parser can land one ULP off for some values
+// (e.g. 906.7979265841685 parsed as …684), so the re-serialized bytes no
+// longer matched what the honest sender MAC'd: a real-time push got the
+// sender put into rejection backoff, and a catch-up `ChangesetResponse` was
+// dropped every round (the cursor never advanced). Fixed by exact float
+// parsing (serde_json `float_roundtrip`), receiver-side, no wire change.
+//
+// Seeds 251–254 (see the test seed range table).
+// ---------------------------------------------------------------------------
+
+/// f64 values whose JSON text did not survive serde_json's default parser
+/// (bit patterns; a subset of the corpus in the `auth` unit tests).
+const HARD_F64_BITS: &[u64] = &[
+    0x408c566227553ce7, // 906.7979265841685 (the #121 report)
+    0x40955a0fca3151a4, // 1366.5154197412567
+    0x409e713593620ba6, // 1948.3023200339899
+    0x40c30d8fbb82cd94, // 9755.122909880047
+    0x407787d55138f330, // 376.48957941289973
+    0x406c0b91e37a2491, // 224.36155866485618
+    0x3c9ae8905bd77ae6, // 9.335744933994957e-17
+    0xac76aeb5a047dbc6, // -1.6990709035471285e-94
+    0x6786d31b243ac0a4, // 5.084767197776064e+190
+    0x88048db0941040fb, // -4.86316685362126e-270
+    0x047e5413ef331597, // 4.9793661468752357e-287
+    0xb669f0d1dedd2e28, // -1.4199479060737825e-46
+];
+
+async fn make_typed_psk_peer(db_url: &str, topic: &str, seed: u8) -> wavesyncdb::WaveSyncDb {
+    let peer = WaveSyncDbBuilder::new(db_url, topic)
+        .with_node_id(common::make_node_id(seed))
+        .with_passphrase("float-hmac-121")
+        .with_mdns_query_interval(Duration::from_millis(100))
+        .with_mdns_ttl(Duration::from_secs(5))
+        .with_sync_interval(Duration::from_secs(2))
+        .build()
+        .await
+        .expect("Failed to create peer");
+    peer.schema()
+        .register(typed_row::Entity)
+        .register(blob_row::Entity)
+        .sync()
+        .await
+        .expect("Failed to sync schema");
+    peer
+}
+
+async fn insert_hard_ratios(db: &wavesyncdb::WaveSyncDb, prefix: &str) {
+    for (i, bits) in HARD_F64_BITS.iter().enumerate() {
+        typed_row::ActiveModel {
+            id: Set(format!("{prefix}{i}")),
+            name: Set(format!("reading {i}")),
+            count: Set(i as i64),
+            ratio: Set(f64::from_bits(*bits)),
+            flag: Set(false),
+            memo: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+}
+
+/// The REAL value as the sender actually ships it: change capture encodes
+/// cells with SQLite's `json_object()`, which prints REALs with 15
+/// significant digits (`%!.15g`). Parsed with the std (exact) parser so the
+/// expectation does not depend on serde_json's float handling.
+async fn shipped_ratio(db: &wavesyncdb::WaveSyncDb, id: &str) -> Option<f64> {
+    #[derive(FromQueryResult)]
+    struct JsonRow {
+        j: String,
+    }
+    let row = JsonRow::find_by_statement(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Sqlite,
+        "SELECT json_object('r', ratio) AS j FROM typed_rows WHERE id = ?",
+        [id.into()],
+    ))
+    .one(db)
+    .await
+    .unwrap()?;
+    let text = row.j.strip_prefix("{\"r\":")?.strip_suffix('}')?;
+    Some(text.parse().expect("json_object rendered a non-number"))
+}
+
+/// `true` once `to` holds every `prefix*` row with exactly the ratio `from`
+/// shipped (bit-for-bit).
+async fn hard_ratios_match(
+    from: &wavesyncdb::WaveSyncDb,
+    to: &wavesyncdb::WaveSyncDb,
+    prefix: &str,
+) -> bool {
+    for i in 0..HARD_F64_BITS.len() {
+        let id = format!("{prefix}{i}");
+        let want = shipped_ratio(from, &id).await.expect("sender row missing");
+        let got = typed_row::Entity::find_by_id(id).one(to).await.unwrap();
+        match got {
+            Some(g) if g.ratio.to_bits() == want.to_bits() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Fails if any `PeerRejected` event was observed on `rx`.
+fn assert_no_rejection(
+    rx: &mut tokio::sync::broadcast::Receiver<wavesyncdb::network_status::NetworkEvent>,
+    who: &str,
+) {
+    loop {
+        match rx.try_recv() {
+            Ok(wavesyncdb::network_status::NetworkEvent::PeerRejected(p)) => {
+                panic!("{who} rejected honest peer {p:?} (HMAC verify failed on REAL values)")
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Catch-up path: B joins after A already holds the rows, so they can only
+/// arrive in a `ChangesetResponse`.
+#[tokio::test]
+async fn test_121_real_values_verify_on_catch_up() {
+    common::init_test_tracing();
+    let topic = format!("test-121-vv-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(20);
+
+    let a = make_typed_psk_peer(&mem_db("f121_vv_a"), &topic, 251).await;
+    let mut rx_a = a.network_event_rx();
+    insert_hard_ratios(&a, "vv").await;
+
+    let b = make_typed_psk_peer(&mem_db("f121_vv_b"), &topic, 252).await;
+    let mut rx_b = b.network_event_rx();
+
+    assert_eventually("B catches up every REAL value exactly", timeout, || async {
+        hard_ratios_match(&a, &b, "vv").await
+    })
+    .await;
+    assert_no_rejection(&mut rx_a, "A");
+    assert_no_rejection(&mut rx_b, "B");
+}
+
+/// Real-time path: both peers are verified group members first, then A
+/// writes the hard values and they must arrive by push without B rejecting A.
+#[tokio::test]
+async fn test_121_real_values_verify_on_push() {
+    common::init_test_tracing();
+    let topic = format!("test-121-push-{}", Uuid::new_v4());
+    let timeout = Duration::from_secs(20);
+
+    let a = make_typed_psk_peer(&mem_db("f121_push_a"), &topic, 253).await;
+    let b = make_typed_psk_peer(&mem_db("f121_push_b"), &topic, 254).await;
+    let mut rx_a = a.network_event_rx();
+    let mut rx_b = b.network_event_rx();
+
+    assert_eventually("A and B verified each other", timeout, || async {
+        a.network_status().group_peer_count() > 0 && b.network_status().group_peer_count() > 0
+    })
+    .await;
+
+    insert_hard_ratios(&a, "push").await;
+    assert_eventually("B received every REAL value exactly", timeout, || async {
+        hard_ratios_match(&a, &b, "push").await
+    })
+    .await;
+
+    // And the link is still healthy afterwards: a plain follow-up write from
+    // A arrives promptly (a rejected peer would sit in backoff).
+    typed_row::ActiveModel {
+        id: Set("after".into()),
+        name: Set("after".into()),
+        count: Set(1),
+        ratio: Set(0.5),
+        flag: Set(true),
+        memo: Set(None),
+    }
+    .insert(&a)
+    .await
+    .unwrap();
+    assert_eventually("B receives a later write", timeout, || async {
+        typed_row::Entity::find_by_id("after")
+            .one(&b)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_no_rejection(&mut rx_a, "A");
+    assert_no_rejection(&mut rx_b, "B");
+}
