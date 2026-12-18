@@ -12,6 +12,19 @@
   id `/rendezvous/1.0.0`, limits and TTLs) that answers a namespace-less
   `Discover` with `E_INVALID_NAMESPACE`. `wavesyncdb` clients always discover
   by namespace and are unaffected.
+- **One client can no longer exhaust the global mailbox quota (#123).**
+  Append rate state now survives disconnects (it used to be dropped when the
+  peer's last connection closed, so reconnecting refilled it) and is keyed by
+  PeerId *and* public source IP (IPv6 per /64), so minting fresh PeerIds no
+  longer mints fresh budget. Appends are budgeted in bytes as well as count.
+  When the global cap is reached, the relay evicts the oldest entries of the
+  topic using the most bytes instead of refusing every tenant's appends;
+  readers of the evicted topic see the usual gap → reconcile signal. New
+  knobs: `MAILBOX_APPEND_BYTES_PER_MIN` (default 8 MiB),
+  `MAILBOX_APPEND_BYTES_BURST` (default 128 MiB),
+  `MAILBOX_IP_BUDGET_MULTIPLIER` (default 4; 0 = PeerId only).
+  `MAILBOX_MAX_ENTRY_BYTES` stays at 4 MiB: clients send whole changesets and
+  whole rows, so a lower cap would reject entries accepted today.
 
 ## v0.10.0 — 18/12/2026
 
