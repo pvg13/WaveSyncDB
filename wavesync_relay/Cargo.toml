@@ -39,4 +39,12 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 jsonwebtoken = "9"
 base64 = "0.22"
 prometheus-client = "0.23"
+# Wire codec + bookkeeping of the relay's own rendezvous server
+# (src/rendezvous_server/, issue #124). Same versions libp2p-rendezvous
+# 0.17.1 uses, so the lockfile gains no new packages.
+quick-protobuf = "0.8"
+quick-protobuf-codec = "0.3.1"
+asynchronous-codec = "0.7"
+bimap = "0.6.3"
+hashlink = "0.11"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

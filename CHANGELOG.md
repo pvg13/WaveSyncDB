@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Security (relay)
+- **Rendezvous no longer enumerates group topics (#124).** The stock
+  libp2p-rendezvous server answers a `Discover` without a namespace with the
+  registrations of every namespace, and on this relay a namespace is the
+  group's derived topic — the string the mailbox and push handlers treat as
+  a capability. One anonymous request listed every active group. The relay
+  now runs its own copy of the rendezvous server (same wire format, protocol
+  id `/rendezvous/1.0.0`, limits and TTLs) that answers a namespace-less
+  `Discover` with `E_INVALID_NAMESPACE`. `wavesyncdb` clients always discover
+  by namespace and are unaffected.
+
 ## v0.10.0 — 18/12/2026
 
 Crate versions: `wavesyncdb` 0.10.0, `wavesyncdb_derive` 0.3.1 (unchanged),

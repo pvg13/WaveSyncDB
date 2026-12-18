@@ -6,6 +6,7 @@ mod push_protocol;
 mod push_retry;
 mod push_sender;
 mod push_store;
+mod rendezvous_server;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -257,7 +258,10 @@ struct Cli {
 struct RelayServerBehaviour {
     connection_limits: connection_limits::Behaviour,
     relay: relay::Behaviour,
-    rendezvous: rendezvous::server::Behaviour,
+    // The relay's own rendezvous server (not libp2p's stock one): refuses
+    // namespace-less Discover, which would enumerate every group's topic
+    // (issue #124). Wire-compatible with the stock client.
+    rendezvous: rendezvous_server::Behaviour,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
     autonat: libp2p::autonat::v2::server::Behaviour,
@@ -803,8 +807,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             RelayServerBehaviour {
                 connection_limits: connection_limits::Behaviour::new(conn_limits),
                 relay: relay::Behaviour::new(key.public().to_peer_id(), relay_config),
-                rendezvous: rendezvous::server::Behaviour::new(
-                    rendezvous::server::Config::default().with_min_ttl(120), // Allow 2-minute TTL for mobile clients
+                rendezvous: rendezvous_server::Behaviour::new(
+                    rendezvous_server::Config::default().with_min_ttl(120), // Allow 2-minute TTL for mobile clients
                 ),
                 identify,
                 ping: ping::Behaviour::new(
@@ -1106,7 +1110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 libp2p_metrics.record(&event);
             }
             SwarmEvent::Behaviour(RelayServerBehaviourEvent::Rendezvous(event)) => {
-                use libp2p::rendezvous::server::Event as RzEvent;
+                use rendezvous_server::Event as RzEvent;
                 match event {
                     // Routine, high-frequency churn (peers re-register every
                     // ~TTL/2 and discover on every cycle). At debug so the
@@ -1131,6 +1135,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             registrations.len(),
                         );
                         relay_metrics.rendezvous_discover_served();
+                    }
+                    RzEvent::DiscoverNotServed {
+                        enquirer,
+                        error: rendezvous::ErrorCode::InvalidNamespace,
+                    } => {
+                        // No real client sends a namespace-less Discover (it
+                        // would enumerate every group's topic, issue #124) —
+                        // worth seeing in the log.
+                        tracing::info!(
+                            "Rendezvous: refused namespace-less discover from {enquirer}"
+                        );
                     }
                     RzEvent::DiscoverNotServed { enquirer, error } => {
                         // Mostly the benign first-page / expired-cookie case the
