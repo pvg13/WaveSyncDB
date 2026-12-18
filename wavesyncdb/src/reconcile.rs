@@ -175,12 +175,27 @@ fn split_into_fingerprints(
 }
 
 /// Indices `[start, end)` of `local` (sorted) covered by `[lo, hi)`.
-fn range_bounds(local: &[LocalCell], lo: Option<&[u8]>, hi: Option<&[u8]>) -> (usize, usize) {
+///
+/// Both bounds come from the peer. Returns `None` for an inverted range
+/// (`lo > hi`), which no honest peer emits: slicing with `start > end` would
+/// panic — and on wasm a panic aborts the whole engine module (#127).
+fn range_bounds(
+    local: &[LocalCell],
+    lo: Option<&[u8]>,
+    hi: Option<&[u8]>,
+) -> Option<(usize, usize)> {
+    if let (Some(l), Some(h)) = (lo, hi)
+        && l > h
+    {
+        return None;
+    }
     let start = lo.map_or(0, |b| local.partition_point(|c| c.key.as_slice() < b));
     let end = hi.map_or(local.len(), |b| {
         local.partition_point(|c| c.key.as_slice() < b)
     });
-    (start, end)
+    // Implied by the check above on a sorted `local`; kept so a future change
+    // to the bound computation can never reintroduce the panic.
+    (start <= end).then_some((start, end))
 }
 
 fn to_range_item(c: &LocalCell) -> RangeItem {
@@ -209,7 +224,12 @@ pub fn reconcile_step(
         // of message order and of any converged ranges dropped by the peer.
         let lo = entry.lower.as_deref();
         let hi = entry.upper.as_deref();
-        let (start, end) = range_bounds(local, lo, hi);
+        let Some((start, end)) = range_bounds(local, lo, hi) else {
+            // Malformed (inverted) range from the peer — skip this entry only;
+            // the rest of the message is still processed.
+            tracing::warn!("reconcile: dropping range entry with inverted bounds (lower > upper)");
+            continue;
+        };
         let slice = &local[start..end];
 
         match &entry.payload {
@@ -441,6 +461,48 @@ mod tests {
         run_exchange(&mut a, &mut b);
         assert_eq!(a.len(), 50);
         assert_eq!(fps(&a), fps(&b));
+    }
+
+    #[test]
+    fn inverted_range_bounds_are_dropped_not_panicked_on() {
+        // #127: a peer-supplied entry with lower > upper used to slice
+        // `local[start..end]` with start > end and panic (aborting the wasm
+        // module). Every payload kind must be dropped as malformed instead.
+        let local = make_set((0..100).map(|i| (i, 1)));
+        let hi_key = local[80].key.clone();
+        let lo_key = local[10].key.clone();
+        let payloads = vec![
+            RangePayload::Fingerprint([9u8; 32]),
+            RangePayload::IdList(vec![]),
+            RangePayload::Resolve {
+                transfer: vec![local[5].change.clone()],
+                request: vec![local[50].key.clone()],
+            },
+            RangePayload::Transfer(vec![local[5].change.clone()]),
+        ];
+        for payload in payloads {
+            let entry = RangeEntry {
+                lower: Some(hi_key.clone()),
+                upper: Some(lo_key.clone()),
+                payload,
+            };
+            let (reply, to_apply) = reconcile_step(&local, &[entry]);
+            assert!(reply.is_empty(), "malformed entry must produce no reply");
+            assert!(to_apply.is_empty(), "malformed entry must apply nothing");
+        }
+        // A well-formed entry alongside a malformed one is still processed.
+        let bad = RangeEntry {
+            lower: Some(hi_key.clone()),
+            upper: Some(lo_key.clone()),
+            payload: RangePayload::Fingerprint([9u8; 32]),
+        };
+        let good = RangeEntry {
+            lower: Some(lo_key.clone()),
+            upper: Some(hi_key.clone()),
+            payload: RangePayload::Fingerprint([9u8; 32]),
+        };
+        let (reply, _) = reconcile_step(&local, &[bad, good]);
+        assert!(!reply.is_empty(), "the valid entry must still be answered");
     }
 
     #[test]

@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **A malformed reconcile range no longer crashes the engine (#127).** A
+  reconciliation entry whose lower bound sorted after its upper bound made
+  the receiver slice its cell list backwards and panic — on the web this
+  aborted the whole sync module. Such entries are now dropped (with a
+  warning) and the rest of the message is still processed.
+
 - **A row deleted and re-inserted in one drain no longer disappears on
   receivers (#128).** When one drain held a DELETE and a re-INSERT of the
   same primary key (a transaction through `db.inner()`, a multi-statement
