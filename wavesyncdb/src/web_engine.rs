@@ -56,7 +56,7 @@ use gloo_timers::future::IntervalStream;
 use libp2p::{
     Multiaddr, PeerId as LibPeerId, Swarm, SwarmBuilder, identify, identity, noise, ping,
     request_response,
-    swarm::{NetworkBehaviour, SwarmEvent},
+    swarm::{ConnectionId, NetworkBehaviour, SwarmEvent},
     yamux,
 };
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot, watch};
@@ -169,6 +169,9 @@ enum Command {
     /// as `ChangesetResponse`/`Push` traffic and is applied through the
     /// normal CRDT path).
     ForceResync,
+    /// Dial a peer at an explicit multiaddr (bootstrap / invite-carried
+    /// address). Fire-and-forget; see [`WebSyncClient::dial_peer`].
+    DialPeer(Multiaddr),
 }
 
 /// Browser-side sync client.
@@ -263,6 +266,11 @@ pub struct WebSyncStatus {
     /// value + `relay_connected == true` means the link is healthy.
     pub relay_reconnect_attempts: u32,
     pub connected_peer_ids: Vec<String>,
+    /// Subset of `connected_peer_ids` reached over at least one **direct**
+    /// connection (not a relay circuit) — e.g. WebRTC-direct to a native
+    /// peer that runs a browser listener. A peer listed here keeps syncing
+    /// if the relay goes away.
+    pub direct_peer_ids: Vec<String>,
     /// User-facing topics this client currently holds a group for, **default
     /// group first**. Grows on [`WebSyncClient::join_group`] and shrinks on
     /// [`WebSyncClient::leave_group`]. UIs can render a group switcher from
@@ -661,6 +669,14 @@ impl WebSyncClient {
                 )
             })
             .map_err(|e| WebSyncError::Setup(format!("transport: {e}")))?
+            // WebRTC-direct: dials a native peer's browser listener
+            // (`/udp/…/webrtc-direct/certhash/…`) without any relay. The
+            // transport authenticates with Noise itself and verifies the
+            // certhash, so it yields `(PeerId, muxer)` directly.
+            .with_other_transport(|key| {
+                libp2p::webrtc_websys::Transport::new(libp2p::webrtc_websys::Config::new(key))
+            })
+            .map_err(|e| WebSyncError::Setup(format!("webrtc transport: {e}")))?
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| WebSyncError::Setup(format!("relay client: {e}")))?
             .with_behaviour(|key, relay_client| WebBehaviour {
@@ -786,6 +802,7 @@ impl WebSyncClient {
             relay_connected: false,
             relay_reconnect_attempts: 0,
             connected_peer_ids: Vec::new(),
+            direct_peer_ids: Vec::new(),
             // The default group is present from construction; join/leave
             // grow and shrink this list. Auto-rejoined groups are included
             // from the first snapshot — default first, matching the
@@ -917,6 +934,36 @@ impl WebSyncClient {
     /// task is gone.
     pub fn force_resync(&self) {
         let _ = self.cmd_tx.send(Command::ForceResync);
+    }
+
+    /// Dial a peer directly at `multiaddr`, without waiting for the relay
+    /// to introduce it.
+    ///
+    /// Meant for addresses the app learned out of band: an invite link, a
+    /// bootstrap list, or a native node's
+    /// `NetworkStatus::browser_listen_addrs` (a native peer built with
+    /// `with_browser_listener`, address shape
+    /// `/ip4/…/udp/…/webrtc-direct/certhash/…/p2p/<peer-id>`). It works
+    /// with the relay down. The address must end in `/p2p/<peer-id>`: the
+    /// connection is authenticated against that id (Noise), and the
+    /// regular per-group HMAC checks apply to everything synced over it.
+    /// A successful connection is cached like any other, so the next page
+    /// load redials it on its own.
+    ///
+    /// Returns [`WebSyncError::InvalidMultiaddr`] for an unparsable address
+    /// or one without a trailing peer id. Dial failures are asynchronous
+    /// and only logged.
+    pub fn dial_peer(&self, multiaddr: &str) -> Result<(), WebSyncError> {
+        let addr: Multiaddr = multiaddr
+            .parse()
+            .map_err(|e: libp2p::multiaddr::Error| WebSyncError::InvalidMultiaddr(e.to_string()))?;
+        if peer_id_from_multiaddr(&addr).is_none() {
+            return Err(WebSyncError::InvalidMultiaddr(
+                "address must end in /p2p/<peer-id>".into(),
+            ));
+        }
+        let _ = self.cmd_tx.send(Command::DialPeer(addr));
+        Ok(())
     }
 
     /// High-level local write.
@@ -1374,6 +1421,7 @@ impl WebSyncClient {
             relay_connected: false,
             relay_reconnect_attempts: 0,
             connected_peer_ids: Vec::new(),
+            direct_peer_ids: Vec::new(),
             joined_topics: vec![user_topic.to_string()],
         });
 
@@ -1918,8 +1966,18 @@ fn group_for_topic<'a>(
 /// is *not* inserted into `connected` (the relay isn't a sync peer
 /// and shouldn't see snapshot fan-out) — so we can't derive its
 /// connection state from the set.
-fn push_status(state: &EngineState, connected: &HashSet<LibPeerId>, relay_connected: bool) {
+fn push_status(
+    state: &EngineState,
+    connected: &HashSet<LibPeerId>,
+    conn_paths: &ConnPaths,
+    relay_connected: bool,
+) {
     let connected_peer_ids = connected.iter().map(|p| p.to_string()).collect();
+    let direct_peer_ids = connected
+        .iter()
+        .filter(|p| has_direct(conn_paths, p))
+        .map(|p| p.to_string())
+        .collect();
     // Snapshot the immutable fields (local + relay peer ids) into owned
     // values *before* calling `send_replace`. Inlining `borrow()` into
     // the `send_replace` argument list keeps the read-guard alive across
@@ -1950,6 +2008,7 @@ fn push_status(state: &EngineState, connected: &HashSet<LibPeerId>, relay_connec
         // Carried forward — only `bump_reconnect_attempts` advances it.
         relay_reconnect_attempts,
         connected_peer_ids,
+        direct_peer_ids,
         // Carried forward — only join/leave (`update_joined_topics`) moves it.
         joined_topics,
     });
@@ -2159,6 +2218,10 @@ async fn run_loopback(
                     }
                     Some(Command::LeaveGroup { ack, .. }) => {
                         let _ = ack.send(Err(WebSyncError::Unsupported));
+                    }
+                    Some(Command::DialPeer(addr)) => {
+                        // No swarm on the loopback path — nothing to dial.
+                        tracing::debug!("WebSyncClient (loopback): ignoring dial_peer({addr})");
                     }
                     Some(Command::ForceResync) => {
                         // Loopback has no swarm/relay/peer-discovery, and the
@@ -2657,8 +2720,62 @@ async fn run_swarm(
     // entries.
     let mut cached_predial_done = false;
     let mut sync_interval = IntervalStream::new(30_000);
+    // Per-peer live connections and whether each is a relay circuit.
+    let mut conn_paths: ConnPaths = HashMap::new();
+    // Redundant relay circuits to close once a direct connection to the same
+    // peer is up. Deferred to the loop head (not closed inside the event
+    // handler) for the same executor-reentrancy reason as the queues above.
+    let mut pending_closes: Vec<ConnectionId> = Vec::new();
+    // Peers whose identify-reported direct addresses we already dialed on
+    // their current connection (cleared on full disconnect), so identify
+    // pushes don't re-trigger dials.
+    let mut direct_dial_tried: HashSet<LibPeerId> = HashSet::new();
+
+    // Direct cached addresses (a native peer's WebRTC-direct browser
+    // listener) need no relay: they go into the direct book, whose redial
+    // tick (first run immediately) dials them right away, so a page whose
+    // relay is down still reaches the peers it met before. Circuit
+    // addresses wait for the relay (below).
+    let mut direct_book = DirectBook::default();
+    {
+        let local_pid = *swarm.local_peer_id();
+        let mut per_peer: HashMap<LibPeerId, Vec<Multiaddr>> = HashMap::new();
+        for entry in &state.cached_peer_addrs {
+            let Ok(addr) = entry.multiaddr.parse::<Multiaddr>() else {
+                continue;
+            };
+            let Some(target) = peer_id_from_multiaddr(&addr) else {
+                continue;
+            };
+            if target == local_pid || Some(target) == state.relay_peer_id {
+                continue;
+            }
+            per_peer.entry(target).or_default().push(addr);
+        }
+        for (peer, addrs) in per_peer {
+            direct_book.remember(peer, &direct_candidates(peer, addrs.iter()));
+        }
+        if !direct_book.addrs.is_empty() {
+            tracing::info!(
+                "WebSyncClient: {} peer(s) with cached direct addresses",
+                direct_book.addrs.len()
+            );
+        }
+    }
+    let mut direct_tick = IntervalStream::new(DIRECT_RETRY_BASE_MS as u32);
+    let mut direct_tick_due_now = true;
 
     loop {
+        for id in pending_closes.drain(..) {
+            // `false` = already gone; nothing to do.
+            let _ = swarm.close_connection(id);
+        }
+        if direct_tick_due_now {
+            direct_tick_due_now = false;
+            for (peer, addrs) in direct_book.due(&connected, js_sys::Date::now()) {
+                dial_direct(&mut swarm, peer, addrs);
+            }
+        }
         // Announce every not-yet-announced group to the relay the moment
         // it connects (relay peer-ids arrive via `pending_announces`).
         // One `AnnouncePresence` per group; the flag dedups within a
@@ -2839,11 +2956,27 @@ async fn run_swarm(
                             arm_immediate_relay_reconnect(&mut reconnect_timer);
                         }
                     }
+                    Some(Command::DialPeer(addr)) => {
+                        // Validated by `dial_peer`: ends in /p2p/<id>.
+                        if let Some(peer) = peer_id_from_multiaddr(&addr) {
+                            tracing::info!("WebSyncClient: dial_peer({addr})");
+                            if addr_is_browser_direct(&addr) {
+                                // Remembered, so the peer is redialed after
+                                // a disconnect even with no relay around.
+                                direct_book.remember(peer, std::slice::from_ref(&addr));
+                                direct_book.connected(&peer);
+                            }
+                            dial_direct(&mut swarm, peer, vec![addr]);
+                        }
+                    }
                     None => {
                         tracing::info!("WebSyncClient: command channel closed, exiting");
                         return;
                     }
                 }
+            }
+            _ = direct_tick.next() => {
+                direct_tick_due_now = true;
             }
             _ = sync_interval.next() => {
                 for peer in connected.iter().copied().collect::<Vec<_>>() {
@@ -2886,6 +3019,10 @@ async fn run_swarm(
                 handle_event(
                     event,
                     &mut connected,
+                    &mut conn_paths,
+                    &mut pending_closes,
+                    &mut direct_dial_tried,
+                    &mut direct_book,
                     &mut relay_connected,
                     &mut relay_dial_pending,
                     &mut relay_reconnect_attempts,
@@ -2921,6 +3058,10 @@ async fn run_swarm(
                             continue;
                         }
                         if connected.contains(&target) {
+                            continue;
+                        }
+                        // Direct addresses were already dialed at startup.
+                        if !addr_is_circuit(&addr) {
                             continue;
                         }
                         match swarm.dial(addr.clone()) {
@@ -3176,6 +3317,10 @@ fn record_hmac_rejection(
 async fn handle_event(
     event: SwarmEvent<WebBehaviourEvent>,
     connected: &mut HashSet<LibPeerId>,
+    conn_paths: &mut ConnPaths,
+    pending_closes: &mut Vec<ConnectionId>,
+    direct_dial_tried: &mut HashSet<LibPeerId>,
+    direct_book: &mut DirectBook,
     relay_connected: &mut bool,
     // Relay auto-reconnect state (#30) — see `run_swarm` locals.
     relay_dial_pending: &mut bool,
@@ -3195,7 +3340,10 @@ async fn handle_event(
         .and_then(|g| g.store.clone());
     match event {
         SwarmEvent::ConnectionEstablished {
-            peer_id, endpoint, ..
+            peer_id,
+            endpoint,
+            connection_id,
+            ..
         } => {
             if Some(peer_id) == state.relay_peer_id {
                 // Connected to the relay — register our topic and ask
@@ -3236,8 +3384,40 @@ async fn handle_event(
                 pending_announces.push(peer_id);
             } else {
                 connected.insert(peer_id);
+                let relayed = addr_is_circuit(endpoint.get_remote_address());
+                let peer_conns = conn_paths.entry(peer_id).or_default();
+                peer_conns.insert(connection_id, relayed);
+                // Prefer the direct path: once a direct connection to this
+                // peer exists, close its relay circuit(s) so data stops
+                // flowing through the relay. Request-response would
+                // otherwise spread requests over both connections.
+                // Also keep a single direct connection: a second one would
+                // take the native peer's last per-peer connection slot.
+                if !relayed {
+                    let older_direct = peer_conns.iter().any(|(id, r)| !*r && *id != connection_id);
+                    if older_direct {
+                        pending_closes.push(connection_id);
+                    }
+                }
+                if peer_conns.values().any(|r| !r) {
+                    for (id, r) in peer_conns.iter() {
+                        if *r {
+                            pending_closes.push(*id);
+                        }
+                    }
+                }
+                direct_book.connected(&peer_id);
+                if !relayed && endpoint.is_dialer() {
+                    let addr = with_peer_suffix(endpoint.get_remote_address(), peer_id);
+                    direct_book.remember(peer_id, std::slice::from_ref(&addr));
+                }
                 tracing::info!(
-                    "WebSyncClient: connected to peer {peer_id} (connected count={})",
+                    "WebSyncClient: connected to peer {peer_id} via {} (connected count={})",
+                    if relayed {
+                        "relay circuit"
+                    } else {
+                        "direct path"
+                    },
                     connected.len()
                 );
                 tracing::debug!(
@@ -3273,9 +3453,15 @@ async fn handle_event(
                 // — see issue #57.
                 pending_version_vectors.push(peer_id);
             }
-            push_status(state, connected, *relay_connected);
+            push_status(state, connected, conn_paths, *relay_connected);
         }
-        SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+        SwarmEvent::ConnectionClosed {
+            peer_id,
+            cause,
+            connection_id,
+            num_established,
+            ..
+        } => {
             if Some(peer_id) == state.relay_peer_id {
                 tracing::info!(
                     "WebSyncClient: disconnected from relay {peer_id} (cause={cause:?})"
@@ -3294,13 +3480,22 @@ async fn handle_event(
                     schedule_relay_reconnect(state, reconnect_timer, relay_reconnect_attempts);
                 }
             } else {
-                connected.remove(&peer_id);
+                if let Some(peer_conns) = conn_paths.get_mut(&peer_id) {
+                    peer_conns.remove(&connection_id);
+                }
+                // A peer stays connected while any of its connections is up
+                // (e.g. the relay circuit closed after a direct one opened).
+                if num_established == 0 {
+                    connected.remove(&peer_id);
+                    conn_paths.remove(&peer_id);
+                    direct_dial_tried.remove(&peer_id);
+                }
                 tracing::info!(
-                    "WebSyncClient: disconnected from peer {peer_id} (connected count={}, cause={cause:?})",
+                    "WebSyncClient: connection to peer {peer_id} closed ({num_established} left, connected count={}, cause={cause:?})",
                     connected.len()
                 );
             }
-            push_status(state, connected, *relay_connected);
+            push_status(state, connected, conn_paths, *relay_connected);
         }
         SwarmEvent::OutgoingConnectionError { error, peer_id, .. } => {
             tracing::warn!("WebSyncClient: dial failure ({peer_id:?}): {error}");
@@ -3313,9 +3508,19 @@ async fn handle_event(
             // mirrors native's gated `OutgoingConnectionError` handler).
             // Skip when the peer was the relay (relay reconnects have
             // their own state machine) or unknown.
+            // Also skip failed *direct* attempts (WebRTC-direct to a native
+            // listener the browser can't reach, e.g. behind NAT): they fail
+            // while the circuit works on every page load, and counting them
+            // would age the working circuit entries out of the cache.
+            let direct_attempt_only = matches!(
+                &error,
+                libp2p::swarm::DialError::Transport(errs)
+                    if !errs.is_empty() && errs.iter().all(|(a, _)| addr_is_browser_direct(a))
+            );
             if let (Some(store), Some(pid)) = (default_store.clone(), peer_id)
                 && Some(pid) != state.relay_peer_id
                 && connected.contains(&pid)
+                && !direct_attempt_only
             {
                 let peer_str = pid.to_string();
                 wasm_bindgen_futures::spawn_local(async move {
@@ -3340,6 +3545,27 @@ async fn handle_event(
             handle_push_event(ev, groups, state, swarm);
         }
         SwarmEvent::Behaviour(WebBehaviourEvent::Ping(_)) => {}
+        SwarmEvent::Behaviour(WebBehaviourEvent::Identify(identify::Event::Received {
+            peer_id,
+            info,
+            ..
+        })) => {
+            // A sync peer we only reach through the relay told us its listen
+            // addresses. If it runs a browser listener (WebRTC-direct with a
+            // certhash), dial that directly; the circuit is closed once the
+            // direct connection is up. Identify runs inside the
+            // Noise-authenticated connection to `peer_id`, and the dial is
+            // pinned to that id, so a bogus address can only fail.
+            if Some(peer_id) != state.relay_peer_id
+                && connected.contains(&peer_id)
+                && !has_direct(conn_paths, &peer_id)
+                && direct_dial_tried.insert(peer_id)
+            {
+                let addrs = direct_candidates(peer_id, info.listen_addrs.iter());
+                direct_book.remember(peer_id, &addrs);
+                dial_direct(swarm, peer_id, addrs);
+            }
+        }
         SwarmEvent::Behaviour(WebBehaviourEvent::Identify(_)) => {}
         SwarmEvent::Behaviour(WebBehaviourEvent::RelayClient(_)) => {}
         _ => {}
@@ -3488,6 +3714,7 @@ fn handle_push_event(
 
                 let mut best_per_peer: std::collections::HashMap<LibPeerId, Multiaddr> =
                     std::collections::HashMap::new();
+                let mut direct_seen: Vec<Multiaddr> = Vec::new();
                 for addr_str in peers {
                     let addr: Multiaddr = match addr_str.parse() {
                         Ok(a) => a,
@@ -3507,6 +3734,9 @@ fn handle_push_event(
                     {
                         continue;
                     }
+                    if addr_is_browser_direct(&addr) {
+                        direct_seen.push(addr.clone());
+                    }
                     let new_score = score_addr(&addr);
                     best_per_peer
                         .entry(target_peer)
@@ -3518,7 +3748,27 @@ fn handle_push_event(
                         .or_insert(addr);
                 }
 
+                // Direct (browser-dialable) addresses of each listed peer are
+                // dialed alongside the chosen circuit: whichever connects
+                // first syncs, and a direct connection retires the circuit.
+                let mut direct_per_peer: HashMap<LibPeerId, Vec<Multiaddr>> = HashMap::new();
+                for addr in best_per_peer.values().chain(direct_seen.iter()) {
+                    if addr_is_browser_direct(addr)
+                        && let Some(p) = peer_id_from_multiaddr(addr)
+                    {
+                        let list = direct_per_peer.entry(p).or_default();
+                        if !list.contains(addr) {
+                            list.push(addr.clone());
+                        }
+                    }
+                }
+                for (target, addrs) in &direct_per_peer {
+                    dial_direct(swarm, *target, direct_candidates(*target, addrs.iter()));
+                }
                 for (target, addr) in &best_per_peer {
+                    if addr_is_browser_direct(addr) {
+                        continue; // dialed above
+                    }
                     tracing::debug!("WebSyncClient: dial(PeerList) → {addr} (peer {target})");
                     if let Err(e) = swarm.dial(addr.clone()) {
                         tracing::warn!(
@@ -3539,6 +3789,167 @@ fn handle_push_event(
             tracing::warn!("WebSyncClient: push inbound from {peer} failed: {error}");
         }
         Event::ResponseSent { .. } => {}
+    }
+}
+
+/// Live connections per sync peer: `ConnectionId → is_relayed`. A peer can
+/// hold a relay circuit and a direct (WebRTC-direct) connection at the same
+/// time while the direct one comes up; the circuit is then closed (see
+/// `handle_event`). Drives `WebSyncStatus::direct_peer_ids`.
+type ConnPaths = HashMap<LibPeerId, HashMap<ConnectionId, bool>>;
+
+/// How many direct addresses of one peer we dial from a single hint
+/// (identify listen addrs, PeerList, cache). Bounds the work a peer's
+/// self-reported address list can trigger.
+const MAX_DIRECT_DIALS_PER_PEER: usize = 4;
+
+/// `true` when `addr` routes through a relay circuit.
+fn addr_is_circuit(addr: &Multiaddr) -> bool {
+    addr.iter()
+        .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+}
+
+/// `true` for an address the browser can dial *directly*: WebRTC-direct
+/// with a certhash (a native peer's browser listener) or a WebSocket, and
+/// not through a circuit.
+fn addr_is_browser_direct(addr: &Multiaddr) -> bool {
+    use libp2p::multiaddr::Protocol;
+    if addr_is_circuit(addr) {
+        return false;
+    }
+    let webrtc = addr.iter().any(|p| matches!(p, Protocol::WebRTCDirect))
+        && addr.iter().any(|p| matches!(p, Protocol::Certhash(_)));
+    let ws = addr
+        .iter()
+        .any(|p| matches!(p, Protocol::Ws(_) | Protocol::Wss(_)));
+    webrtc || ws
+}
+
+/// `true` when `peer` has at least one non-circuit connection.
+fn has_direct(conn_paths: &ConnPaths, peer: &LibPeerId) -> bool {
+    conn_paths
+        .get(peer)
+        .is_some_and(|c| c.values().any(|relayed| !relayed))
+}
+
+/// Append `/p2p/<peer>` unless `addr` already ends with it.
+fn with_peer_suffix(addr: &Multiaddr, peer: LibPeerId) -> Multiaddr {
+    use libp2p::multiaddr::Protocol;
+    match addr.iter().last() {
+        Some(Protocol::P2p(p)) if p == peer => addr.clone(),
+        Some(Protocol::P2p(_)) => addr.clone(),
+        _ => addr.clone().with(Protocol::P2p(peer)),
+    }
+}
+
+/// Browser-dialable direct addresses of `peer` from `addrs` (identify
+/// listen addrs, PeerList entries, cache), each carrying the `/p2p/<peer>`
+/// suffix, deduplicated, at most [`MAX_DIRECT_DIALS_PER_PEER`].
+fn direct_candidates<'a>(
+    peer: LibPeerId,
+    addrs: impl IntoIterator<Item = &'a Multiaddr>,
+) -> Vec<Multiaddr> {
+    let mut out: Vec<Multiaddr> = Vec::new();
+    for addr in addrs.into_iter().filter(|a| addr_is_browser_direct(a)) {
+        if out.len() >= MAX_DIRECT_DIALS_PER_PEER {
+            break;
+        }
+        let full = with_peer_suffix(addr, peer);
+        if peer_id_from_multiaddr(&full) == Some(peer) && !out.contains(&full) {
+            out.push(full);
+        }
+    }
+    out
+}
+
+/// Dial `peer` once over the given direct addresses. One dial with several
+/// addresses races them and keeps only the first that connects, so this
+/// opens at most one direct connection (native peers allow two connections
+/// per peer, and a stale one from a reloaded page may still hold a slot).
+/// `Always`: the peer may already be reachable through a relay circuit,
+/// and the point is to add the direct path. Returns `true` if a dial
+/// started.
+fn dial_direct(swarm: &mut Swarm<WebBehaviour>, peer: LibPeerId, addrs: Vec<Multiaddr>) -> bool {
+    use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+    if addrs.is_empty() {
+        return false;
+    }
+    tracing::info!("WebSyncClient: dialing {peer} directly via {addrs:?}");
+    let opts = DialOpts::peer_id(peer)
+        .addresses(addrs)
+        .condition(PeerCondition::Always)
+        .build();
+    match swarm.dial(opts) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!("WebSyncClient: direct dial of {peer} failed: {e}");
+            false
+        }
+    }
+}
+
+/// Direct addresses the browser knows per peer (cache, `dial_peer`,
+/// identify, PeerList), and the redial backoff for peers it has lost. This
+/// is the only way back to a peer while the relay is down: there is no
+/// relay to re-introduce it.
+#[derive(Default)]
+struct DirectBook {
+    addrs: HashMap<LibPeerId, Vec<Multiaddr>>,
+    /// Peer → (consecutive redials, next redial due, `Date.now()` ms).
+    retry: HashMap<LibPeerId, (u32, f64)>,
+}
+
+/// Peers tracked by [`DirectBook`]; bounds what peers' self-reported
+/// addresses can make the browser remember.
+const MAX_DIRECT_BOOK_PEERS: usize = 64;
+/// Direct redial backoff: 2 s doubling to a 30 s cap.
+const DIRECT_RETRY_BASE_MS: f64 = 2_000.0;
+const DIRECT_RETRY_MAX_MS: f64 = 30_000.0;
+
+impl DirectBook {
+    fn remember(&mut self, peer: LibPeerId, addrs: &[Multiaddr]) {
+        if addrs.is_empty() {
+            return;
+        }
+        if !self.addrs.contains_key(&peer) && self.addrs.len() >= MAX_DIRECT_BOOK_PEERS {
+            return;
+        }
+        let list = self.addrs.entry(peer).or_default();
+        for a in addrs {
+            if !list.contains(a) {
+                list.insert(0, a.clone());
+            }
+        }
+        list.truncate(MAX_DIRECT_DIALS_PER_PEER);
+    }
+
+    /// A connection to `peer` is up: reset its backoff.
+    fn connected(&mut self, peer: &LibPeerId) {
+        self.retry.remove(peer);
+    }
+
+    /// Peers not in `connected` whose redial is due; advances their backoff.
+    fn due(
+        &mut self,
+        connected: &HashSet<LibPeerId>,
+        now: f64,
+    ) -> Vec<(LibPeerId, Vec<Multiaddr>)> {
+        let mut out = Vec::new();
+        for (peer, addrs) in &self.addrs {
+            if connected.contains(peer) {
+                continue;
+            }
+            let (fails, next) = self.retry.get(peer).copied().unwrap_or((0, 0.0));
+            if now < next {
+                continue;
+            }
+            let delay =
+                (DIRECT_RETRY_BASE_MS * 2f64.powi(fails.min(8) as i32)).min(DIRECT_RETRY_MAX_MS);
+            self.retry
+                .insert(*peer, (fails.saturating_add(1), now + delay));
+            out.push((*peer, addrs.clone()));
+        }
+        out
     }
 }
 

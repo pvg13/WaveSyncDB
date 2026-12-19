@@ -8,6 +8,8 @@
     <script type="module">
       import init, * as api from './pkg/wavesync_e2e_page.js';
       await init();
+      const logFilter = new URLSearchParams(location.search).get('log');
+      if (logFilter) api.e2e_enable_logs(logFilter === '1' ? 'info' : logFilter);
       // Namespace object plus flat aliases: the puppeteer driver calls
       // window.e2e_init / e2e_status / etc. directly.
       window.wavesyncE2E = api;
@@ -20,6 +22,8 @@
       window.e2e_group_submit = api.e2e_group_submit;
       window.e2e_leave_group = api.e2e_leave_group;
       window.e2e_force_resync = api.e2e_force_resync;
+      window.e2e_dial_peer = api.e2e_dial_peer;
+      window.e2e_peer_addrs = api.e2e_peer_addrs;
       window.e2eReady = true;
     </script>
   </body>

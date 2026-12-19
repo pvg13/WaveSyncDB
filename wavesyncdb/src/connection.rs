@@ -2006,6 +2006,7 @@ pub struct WaveSyncDbBuilder {
     keep_alive_interval: std::time::Duration,
     circuit_max_duration: std::time::Duration,
     tcp_enabled: bool,
+    browser_listener_port: Option<u16>,
     change_channel_capacity: usize,
     tombstone_retention: Option<Option<std::time::Duration>>,
     ios_unspecified_quic_bind: bool,
@@ -2061,6 +2062,7 @@ impl WaveSyncDbBuilder {
             keep_alive_interval: defaults.keep_alive_interval,
             circuit_max_duration: defaults.circuit_max_duration,
             tcp_enabled: defaults.tcp_enabled,
+            browser_listener_port: defaults.browser_listener_port,
             change_channel_capacity: 1024,
             tombstone_retention: None,
             ios_unspecified_quic_bind: defaults.ios_unspecified_quic_bind,
@@ -2179,6 +2181,32 @@ impl WaveSyncDbBuilder {
     /// flipping it on.
     pub fn with_tcp_enabled(mut self, enabled: bool) -> Self {
         self.tcp_enabled = enabled;
+        self
+    }
+
+    /// Listen for **browser peers** on WebRTC-direct, UDP `port`
+    /// (`/ip4/0.0.0.0/udp/<port>/webrtc-direct`, plus IPv6 when enabled).
+    /// Off by default; requires the `browser-listener` cargo feature.
+    ///
+    /// Browsers can't dial QUIC or TCP, so without this every browser ↔
+    /// native connection is a relay circuit, and a browser whose relay is
+    /// down can't sync at all. With it, the listen address (including its
+    /// `/certhash/`) is advertised through identify and the relay's peer
+    /// list, browsers dial it directly, and the circuit is dropped. The same
+    /// sync protocols and HMAC checks run over the direct connection.
+    ///
+    /// Use a **fixed** port and open it (UDP) in the firewall: browsers
+    /// cache the address, and the DTLS certificate behind the `certhash` is
+    /// persisted in the database so the address stays valid across
+    /// restarts. `0` picks an ephemeral port (fine for tests, useless for
+    /// cached addresses). The resulting dial addresses are reported in
+    /// [`NetworkStatus::browser_listen_addrs`](crate::network_status::NetworkStatus::browser_listen_addrs).
+    ///
+    /// Meant for desktops and servers; it costs a UDP socket and the WebRTC
+    /// stack, so leave it off on phones.
+    #[cfg(feature = "browser-listener")]
+    pub fn with_browser_listener(mut self, port: u16) -> Self {
+        self.browser_listener_port = Some(port);
         self
     }
 
@@ -2715,6 +2743,7 @@ impl WaveSyncDbBuilder {
             mailbox_enabled: self.mailbox_enabled,
             mailbox_append_after: self.mailbox_append_after,
             remote_apply_queue_capacity: self.remote_apply_queue_capacity,
+            browser_listener_port: self.browser_listener_port,
         };
 
         // Diagnostics counters are owned jointly by the engine task (writer)

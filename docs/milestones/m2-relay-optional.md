@@ -47,7 +47,7 @@ Other structural facts:
 | Relay-free first contact | new device joins from an invite with the relay down | works on LAN, public IP, or via a member peer-relay |
 | Split-relay convergence | members on different relays | converge (today: never meet) |
 | Relay bytes / device-day | Grafana (from M1) | further down vs v0.10.1 |
-| Browser direct ratio | browser ↔ native e2e | > 0 (today 0: always relayed) |
+| Browser direct ratio | browser ↔ native e2e | > 0 (was 0: always relayed; 1.0 with the Phase 4 browser listener, see item 11) |
 
 ## Phases
 
@@ -57,6 +57,49 @@ Other structural facts:
   - `relay_replaced`: new relay key;
   - `split_relays`.
 - Record the baseline in this doc. This is the M2 equivalent of M1's P0, and it decides the order of Phase 2.
+
+**Done (2026-12-19) — as built.** `tests-e2e/tests/relay_outage.rs` holds seven
+scenarios. Each one asserts the *desired* outcome, and the ones that fail today
+are `#[ignore]`d with the phase item expected to fix them. All of them run
+`without_mdns()`. Each prints a per-phase table, and `zz_relay_outage_baseline_report`
+prints all the tables together. Run them with
+`cargo test -p wavesyncdb-e2e --test relay_outage -- --include-ignored --test-threads=1 --nocapture`.
+
+The harness gained these controls:
+- SIGKILL a relay (`kill_relay`, `kill_extra_relay`);
+- redeploy the primary relay under a new key on the same host (`replace_relay_identity`);
+- extra relays (`with_extra_relays`) and per-peer relay lists (`add_peer_with_relays` → `RELAY_ADDR` + `RELAY_FALLBACKS`);
+- relay dead before peers boot (`with_relay_down_at_start`);
+- restart peers on the same DB with their IPs pinned (`restart_peers_and_wait`);
+- move a peer to a new IP (`move_peer_to_new_ip`).
+
+Without the pinning, Docker hands a restarted peer whatever address is free, often the killed relay's, so a plain restart would silently become an IP change.
+
+Baseline: two full runs, identical pass/fail both times. Times are from the second run. "Cone" is `PortRestrictedConeAutoNATOk`. "Window" is 60 s, or 90 s for the failover phases.
+
+| Scenario | Phase | Today | Time | Notes |
+|---|---|---|---|---|
+| `outage_after_sync_open` | relay killed, live session | PASS | 52 ms | existing direct connection survives |
+| | both restarted, relay down | **FAIL** | — | same IPs; both peers dial their cached address and get no connection |
+| `outage_after_sync_cone` | relay killed, live session | PASS | 52 ms | DCUtR or cross-dial had already gone direct |
+| | both restarted, relay down | **FAIL** | — | same as open |
+| `outage_after_sync_symmetric` (+ always-on public member carol) | relay killed, live session | PASS | 1.3 s (13.8 s in run 1) | A→carol→B: B's catch-up with carol carries A's change |
+| | both restarted, relay down | PASS | 2.3 s | both redial carol's cached address (carol did not restart, so its port is unchanged) |
+| `outage_ip_change` (alice public, bob cone; bob changes IP while the relay is down) | alice→bob | PASS | 10.3 s | bob redials alice's cached address |
+| | bob→alice | PASS | 52 ms | |
+| `relay_replaced_pinned` (cone, relay re-keyed while both apps closed, old key pinned) | reopen, write | **FAIL** | — | no relay; cached addresses are stale |
+| `relay_replaced_fallback` (symmetric, new key pre-configured as fallback) | live session | **FAIL** | 90 s | both stuck in `Connecting`: never failed over |
+| `split_relays` (cone; A: relay0→relay1, B: relay1→relay0) | split, both relays up | **FAIL** | 60 s | both `Listening` on their own relay; they never meet |
+| | B's primary killed | **FAIL** | 90 s | B stuck in `Connecting`: never failed over to relay0 |
+| `first_contact_relay_down` (no NAT, never met) | first write | **FAIL** | 60 s | expected: no source for the address |
+
+What the baseline says:
+1. **Live sessions survive a relay death on every NAT class** when a direct path existed (cone, open) or a reachable third member exists (symmetric). The relay is not on the data path once peers are connected.
+2. **The weak point is the restart.** Two peers that restart while the relay is down never find each other again, even on open, same-IP addresses. The engine listens on `/udp/0`, so the QUIC port changes on every start and every cached address is stale. Phase 1 item 1 must therefore also **persist and reuse the listen port**. Caching listen addresses instead of remote endpoints is not enough on its own. The passing scenarios all had one side that did not restart (carol) or did not change its port (alice in `outage_ip_change`).
+3. **Relay fallback is broken with exactly one fallback.** This is a bug, not just a missing feature. `maybe_reconnect_relay` rotates after every 4 failed ticks, but once the retry count is at least 3 it dials only every 8th tick. Every dial therefore lands after an even number of rotations, which is always the primary. `relay_replaced_fallback` and the failover phase of `split_relays` both stayed in `Connecting` for 90 s. The fix is tiny (rotate on the dial cadence, or rotate *after* a failed dial), but Phase 0 makes no product change. Fix it in Phase 1 item 3, or earlier as a patch.
+4. Transitive delivery through an always-on member already works through catch-up. Phase 2 item 8 (gossip) speeds this up (1.3–13.8 s today, bounded by the 2 s catch-up interval and connection setup), and is not a prerequisite for it.
+
+Order implied for Phase 1: item 1 with a stable listen port (fixes 3 of the 6 failing scenarios), then item 3 plus the rotation fix (2 more), then item 4 (first contact; the test must then pass the invite addresses).
 
 ### Phase 1: quick wins (no wire change, additive config; ships as 0.11.x minor)
 1. **Cache dialable addresses.** Store each peer's identify-reported *listen* addresses and its observed external addresses, tagged by kind (direct / via relay X), instead of the remote endpoint.
@@ -99,6 +142,45 @@ Other structural facts:
     - Native peers listen on WebRTC-direct (or WebTransport where available), so browsers dial them without a circuit.
     - Browser ↔ browser uses WebRTC, with the relay (or a member relay) only for signaling.
     - The browser cache pre-dial stops being gated on `relay_connected`.
+
+**Item 11 browser ↔ native: done (2026-12-19). As built.**
+
+Feasibility with libp2p 0.56 (no libp2p upgrade):
+- **WebRTC-direct works.** The last native release on the libp2p-core 0.43 line is `libp2p-webrtc 0.9.0-alpha.1` (webrtc-rs 0.12). The browser side, `libp2p-webrtc-websys 0.4`, is the `webrtc-websys` feature of libp2p 0.56. `libp2p-webrtc 0.10` needs core 0.44 (the libp2p 0.57 line).
+- **One blocker, patched.** webrtc-dtls 0.11 picks the client's *first* elliptic curve. Chrome 154 lists the hybrid X25519MLKEM768 group first, so every handshake failed with "invalid named curve". `vendor/webrtc-dtls` is 0.11.0 plus the one-line upstream fix from 0.12.0, wired in with `[patch.crates-io]`. A patch only applies in the workspace that declares it, so an app that enables `browser-listener` has to copy the patch line. The libp2p upgrade (#116) removes this.
+- **WebSocket** (`libp2p::websocket`, ws only) works only for pages served over http or localhost. A browser on an https page needs wss with a CA-valid certificate, which a home desktop doesn't have. Not built.
+- **WebTransport** has no native server in rust-libp2p (only `webtransport-websys`, the browser client). Confirmed; not an option.
+
+What was built:
+- Native, opt-in: the `browser-listener` cargo feature plus `WaveSyncDbBuilder::with_browser_listener(port)`.
+  - Listens on `/ip4/0.0.0.0/udp/<port>/webrtc-direct` (and `[::]` when IPv6 is on).
+  - The DTLS certificate is persisted in `_wavesync_meta` (`webrtc_certificate_pem`), so the certhash is stable across restarts. It is regenerated within a day of expiry.
+  - The address goes out through identify, so the relay's PeerList carries it (old relays too: they forward identify listen addresses verbatim). It also appears in `NetworkStatus::browser_listen_addrs`.
+  - The transport is listen-only: natives never dial WebRTC, so native ↔ native and DCUtR keep their connection slots. With the feature off, the swarm gets an empty `OptionalTransport`, so default builds behave exactly as before.
+- Browser:
+  - WebRTC-websys transport added to the swarm.
+  - Direct addresses from identify, PeerList, the IndexedDB cache and the new `WebSyncClient::dial_peer` go into a bounded direct book (64 peers × 4 addresses). Each peer gets one racing dial, so at most one direct connection per peer.
+  - Once a direct connection is up, the relay circuit to that peer is closed.
+  - Lost peers are redialed on a 2 s → 30 s backoff. With the relay down, nothing else can reconnect them.
+  - Cached direct addresses are no longer gated on `relay_connected`. Circuit ones still are, since they need the relay.
+  - `WebSyncStatus::direct_peer_ids` is new.
+  - `connected_peer_ids` now drops a peer only when its last connection closes.
+- No wire, protocol-id, key or topic change. The same HMAC'd sync protocols run over the new transport.
+
+Measured, browser e2e (`tests-e2e/web/serve_and_test.mjs`, local Chrome 154):
+- Scenarios A–D still pass. They run with the listener **off**, so they keep covering the relay-circuit path and the feature-off configuration.
+- E (relay up, native listener on): the browser reaches the native peer directly and a write round-trips while direct, in 2.3 s.
+- F1 (relay killed, page reloaded): the cached direct address reconnects and syncs.
+- F2 (relay down, fresh store given the native's address via `dial_peer`): the native seed row arrives and a write round-trips.
+- F1 + F2 together take 3.7–4.6 s.
+- **Browser direct ratio KPI: 1.0** where the native peer is reachable (it was 0).
+
+Found on the way:
+- A browser that opened two direct connections, then reloaded, was refused by the native peer. Its two stale connections still held both per-peer slots (`max_established_per_peer = 2`). Hence one dial per peer and closing extra direct connections.
+
+Not done:
+- Browser ↔ browser over WebRTC with relay signaling.
+- Native peers behind NAT: the listener needs a reachable UDP port, the same as any direct path. Those browsers keep using the circuit.
 
 ### Phase 5: less for the relay to know (derivation change, so a coordinated release)
 12. **Rotating rendezvous / presence / mailbox identifiers**, e.g. H(topic ‖ epoch-day) with overlap windows. The relay can no longer link a group across days.

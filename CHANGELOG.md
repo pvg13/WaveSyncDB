@@ -47,6 +47,39 @@
   initial identify exchange. The engine now handles the listen-address
   burst (normally about 1 ms, at most 250 ms) before dialing sync peers.
 
+- e2e (`tests-e2e/tests/relay_outage.rs`): relay single-point-of-failure
+  scenarios: relay killed after sync (open, cone and symmetric NAT), relay
+  killed plus an IP change, relay redeployed with a new identity key (pinned,
+  and with the new key as a fallback), members split across two relays, and
+  first contact with the relay down. Each asserts the desired outcome; those
+  that fail today are ignored with the milestone item expected to fix them.
+  The harness can now kill relays, replace the relay's identity, start extra
+  relays, give peers relay fallback lists, and move a peer to a new IP.
+- **Browsers connect to native peers directly, without the relay (M2
+  Phase 4).** New opt-in `browser-listener` cargo feature and
+  `WaveSyncDbBuilder::with_browser_listener(port)`: a desktop/server node also
+  listens on WebRTC-direct (`/udp/<port>/webrtc-direct`). The address, with
+  its `/certhash/`, is advertised through identify and the relay's peer list,
+  and is reported in `NetworkStatus::browser_listen_addrs`. The DTLS
+  certificate is persisted in `_wavesync_meta`, so the certhash survives
+  restarts. The browser client gained the WebRTC transport: it dials a
+  native peer's direct address as soon as it learns it (identify, relay peer
+  list, or cache), then closes the relay circuit. Cached direct addresses
+  are dialed at page load without waiting for the relay, so a page whose
+  relay is down still syncs with the native peers it met before. New
+  `WebSyncClient::dial_peer(addr)` connects to a known address (invite,
+  bootstrap) with no relay at all, and `WebSyncStatus::direct_peer_ids`
+  lists peers reached over a direct connection. Same sync protocols and HMAC
+  checks; no wire, protocol-id or derivation change. Native nodes never dial
+  WebRTC (the transport is listen-only), so native ↔ native is unchanged.
+  Off by default; old peers and relays need nothing.
+
+### Fixed
+
+- Browser client: a peer that held two connections (for example a relay circuit and a
+  direct one) could be dropped from `connected_peer_ids` when either one closed;
+  it now stays connected until its last connection closes.
+
 ## v0.10.1 — 19/12/2026
 
 Crate versions: `wavesyncdb` 0.10.1, `wavesync_relay` 0.5.0,

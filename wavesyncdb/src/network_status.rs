@@ -127,6 +127,13 @@ pub struct NetworkStatus {
     pub local_db_version: u64,
     /// Whether the schema registry is ready.
     pub registry_ready: bool,
+    /// Full dial addresses (`…/webrtc-direct/certhash/…/p2p/<id>`) of the
+    /// opt-in browser listener, one per bound interface. Empty unless the
+    /// node was built with `with_browser_listener` (feature
+    /// `browser-listener`). Hand these to browser peers (invite, bootstrap)
+    /// so they can connect without a relay.
+    #[serde(default)]
+    pub browser_listen_addrs: Vec<String>,
 }
 
 impl NetworkStatus {
@@ -172,6 +179,7 @@ impl Default for NetworkStatus {
             push_registered: false,
             local_db_version: 0,
             registry_ready: false,
+            browser_listen_addrs: Vec::new(),
         }
     }
 }
@@ -357,6 +365,7 @@ mod tests {
             push_registered: false,
             local_db_version: 100,
             registry_ready: true,
+            browser_listen_addrs: Vec::new(),
         };
         let json = serde_json::to_string(&status).unwrap();
         let back: NetworkStatus = serde_json::from_str(&json).unwrap();
