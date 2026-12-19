@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## v0.11.0 — 19/12/2026
+
+Crate versions: `wavesyncdb` 0.11.0, `wavesync_relay` 0.5.0, `wavesync_anchor`
+0.1.0 (new), `wavesyncdb_derive` 0.3.1 (unchanged).
+
+Milestone M2, "relay optional": peers that have met keep syncing when the
+relay is down, replaced or split; members introduce each other (PEX), can
+relay for each other and host the encrypted mailbox; browsers connect
+directly to native peers; and relay-facing identifiers rotate daily. Every new
+role is opt-in. 0.10.1 was prepared but never published; its fixes ship
+here (see the v0.10.1 section below). Deploy relay 0.5.0 first, then upgrade
+every peer together.
+
+Apps enabling the native `browser-listener` feature must copy the root
+`[patch.crates-io]` entry for `webrtc-dtls` (vendored 0.11.0 with the upstream
+0.12 named-curve fix) until upstream publishes it.
+
 > **BREAKING — upgrade all peers together.** Relay-facing group identifiers
 > now rotate daily (below). A peer with this change and a peer without it
 > never meet through any relay, rendezvous server or mailbox host: no
@@ -248,7 +265,7 @@
   direct one) could be dropped from `connected_peer_ids` when either one closed;
   it now stays connected until its last connection closes.
 
-## v0.10.1 — 19/12/2026
+## v0.10.1 — 19/12/2026 (not published; included in v0.11.0)
 
 Crate versions: `wavesyncdb` 0.10.1, `wavesync_relay` 0.5.0,
 `wavesyncdb_derive` 0.3.1 (unchanged).
