@@ -62,19 +62,25 @@ rand = "0.8"
 # and, on Android, `android_logger::Config::with_max_level` (ffi.rs). Scoped
 # to native targets since neither call site exists on wasm32.
 log = { workspace = true }
+# Opt-in WebRTC-direct listener so browsers can dial this node without a
+# relay circuit (`browser-listener` feature, `with_browser_listener`).
+# 0.9.0-alpha.1 is the last release built against libp2p-core 0.43 (the
+# libp2p 0.56 line); 0.10 moved to core 0.44. `pem` lets the DTLS
+# certificate be persisted so the advertised certhash survives restarts.
+libp2p-webrtc = { version = "=0.9.0-alpha.1", features = ["tokio", "pem"], optional = true }
 
 # Wasm32 (browser): no sqlx, no tokio I/O. Provide a minimal wasm-friendly
 # tokio for `sync` primitives only, uuid with `js` for browser entropy, and
-# a libp2p subset that uses WebSocket-websys as the only transport — the
-# only browser-native libp2p transport with mature support and no
-# certificate-pinning friction. WebTransport/WebRTC could be added later.
+# a libp2p subset with two browser transports: WebSocket-websys (to the relay)
+# and WebRTC-websys (`/webrtc-direct/certhash/…` straight to a native peer
+# that runs the opt-in browser listener — no relay on the path).
 #
 # sea-orm is intentionally absent (libsqlite3-sys is a C dep). Browser
 # storage (IndexedDB-backed shadow tables) is a future opt-in.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1.47", default-features = false, features = ["sync", "macros"] }
 uuid = { version = "1", features = ["v4", "js"] }
-libp2p = { version = "0.56.0", default-features = false, features = ["websocket-websys", "request-response", "noise", "yamux", "ping", "identify", "serde", "wasm-bindgen", "macros", "relay"] }
+libp2p = { version = "0.56.0", default-features = false, features = ["websocket-websys", "request-response", "noise", "yamux", "ping", "identify", "serde", "wasm-bindgen", "macros", "relay", "webrtc-websys"] }
 wasm-bindgen-futures = "0.4"
 gloo-timers = { version = "0.3", features = ["futures"] }
 getrandom = { version = "0.2", features = ["js"] }
@@ -184,7 +190,11 @@ mobile-ffi = []
 # Dioxus web apps. The libp2p-backed sync engine, sea-orm connection wrapper,
 # shadow tables, peer tracker, push helpers, and FFI surface are
 # `cfg(not(target_arch = "wasm32"))`-gated and unavailable in browser builds.
-# Browser-side P2P transports (WebSocket / WebRTC / WebTransport) are a
-# separate, future opt-in. Pulls in `derive` so `#[derive(SyncEntity)]`
+# Browser transports: WebSocket (relay) and WebRTC-direct (native peers with
+# the `browser-listener` feature). Pulls in `derive` so `#[derive(SyncEntity)]`
 # auto-generates `impl BrowserEntity` on wasm.
 web = ["derive"]
+# Native: listen on WebRTC-direct so browser peers connect without a relay
+# circuit. Off by default (pulls in the webrtc stack); enable it on
+# desktop/server builds and call `WaveSyncDbBuilder::with_browser_listener`.
+browser-listener = ["dep:libp2p-webrtc"]

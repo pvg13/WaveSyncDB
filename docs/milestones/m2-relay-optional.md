@@ -47,7 +47,7 @@ Other structural facts:
 | Relay-free first contact | new device joins from an invite with the relay down | works on LAN, public IP, or via a member peer-relay |
 | Split-relay convergence | members on different relays | converge (today: never meet) |
 | Relay bytes / device-day | Grafana (from M1) | further down vs v0.10.1 |
-| Browser direct ratio | browser ↔ native e2e | > 0 (today 0: always relayed) |
+| Browser direct ratio | browser ↔ native e2e | > 0 (was 0: always relayed; 1.0 with the Phase 4 browser listener, see item 11) |
 
 ## Phases
 
@@ -140,6 +140,45 @@ Order implied for Phase 1: item 1 with a stable listen port (fixes 3 of the 6 fa
     - Native peers listen on WebRTC-direct (or WebTransport where available), so browsers dial them without a circuit.
     - Browser ↔ browser uses WebRTC, with the relay (or a member relay) only for signaling.
     - The browser cache pre-dial stops being gated on `relay_connected`.
+
+**Item 11 browser ↔ native: done (2026-12-19). As built.**
+
+Feasibility with libp2p 0.56 (no libp2p upgrade):
+- **WebRTC-direct works.** The last native release on the libp2p-core 0.43 line is `libp2p-webrtc 0.9.0-alpha.1` (webrtc-rs 0.12). The browser side, `libp2p-webrtc-websys 0.4`, is the `webrtc-websys` feature of libp2p 0.56. `libp2p-webrtc 0.10` needs core 0.44 (the libp2p 0.57 line).
+- **One blocker, patched.** webrtc-dtls 0.11 picks the client's *first* elliptic curve. Chrome 154 lists the hybrid X25519MLKEM768 group first, so every handshake failed with "invalid named curve". `vendor/webrtc-dtls` is 0.11.0 plus the one-line upstream fix from 0.12.0, wired in with `[patch.crates-io]`. A patch only applies in the workspace that declares it, so an app that enables `browser-listener` has to copy the patch line. The libp2p upgrade (#116) removes this.
+- **WebSocket** (`libp2p::websocket`, ws only) works only for pages served over http or localhost. A browser on an https page needs wss with a CA-valid certificate, which a home desktop doesn't have. Not built.
+- **WebTransport** has no native server in rust-libp2p (only `webtransport-websys`, the browser client). Confirmed; not an option.
+
+What was built:
+- Native, opt-in: the `browser-listener` cargo feature plus `WaveSyncDbBuilder::with_browser_listener(port)`.
+  - Listens on `/ip4/0.0.0.0/udp/<port>/webrtc-direct` (and `[::]` when IPv6 is on).
+  - The DTLS certificate is persisted in `_wavesync_meta` (`webrtc_certificate_pem`), so the certhash is stable across restarts. It is regenerated within a day of expiry.
+  - The address goes out through identify, so the relay's PeerList carries it (old relays too: they forward identify listen addresses verbatim). It also appears in `NetworkStatus::browser_listen_addrs`.
+  - The transport is listen-only: natives never dial WebRTC, so native ↔ native and DCUtR keep their connection slots. With the feature off, the swarm gets an empty `OptionalTransport`, so default builds behave exactly as before.
+- Browser:
+  - WebRTC-websys transport added to the swarm.
+  - Direct addresses from identify, PeerList, the IndexedDB cache and the new `WebSyncClient::dial_peer` go into a bounded direct book (64 peers × 4 addresses). Each peer gets one racing dial, so at most one direct connection per peer.
+  - Once a direct connection is up, the relay circuit to that peer is closed.
+  - Lost peers are redialed on a 2 s → 30 s backoff. With the relay down, nothing else can reconnect them.
+  - Cached direct addresses are no longer gated on `relay_connected`. Circuit ones still are, since they need the relay.
+  - `WebSyncStatus::direct_peer_ids` is new.
+  - `connected_peer_ids` now drops a peer only when its last connection closes.
+- No wire, protocol-id, key or topic change. The same HMAC'd sync protocols run over the new transport.
+
+Measured, browser e2e (`tests-e2e/web/serve_and_test.mjs`, local Chrome 154):
+- Scenarios A–D still pass. They run with the listener **off**, so they keep covering the relay-circuit path and the feature-off configuration.
+- E (relay up, native listener on): the browser reaches the native peer directly and a write round-trips while direct, in 2.3 s.
+- F1 (relay killed, page reloaded): the cached direct address reconnects and syncs.
+- F2 (relay down, fresh store given the native's address via `dial_peer`): the native seed row arrives and a write round-trips.
+- F1 + F2 together take 3.7–4.6 s.
+- **Browser direct ratio KPI: 1.0** where the native peer is reachable (it was 0).
+
+Found on the way:
+- A browser that opened two direct connections, then reloaded, was refused by the native peer. Its two stale connections still held both per-peer slots (`max_established_per_peer = 2`). Hence one dial per peer and closing extra direct connections.
+
+Not done:
+- Browser ↔ browser over WebRTC with relay signaling.
+- Native peers behind NAT: the listener needs a reachable UDP port, the same as any direct path. Those browsers keep using the circuit.
 
 ### Phase 5: less for the relay to know (derivation change, so a coordinated release)
 12. **Rotating rendezvous / presence / mailbox identifiers**, e.g. H(topic ‖ epoch-day) with overlap windows. The relay can no longer link a group across days.

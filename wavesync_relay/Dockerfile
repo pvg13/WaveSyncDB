@@ -22,6 +22,10 @@ RUN cargo chef prepare --recipe-path recipe.json
 # -- Build stage: cook deps, then build --
 FROM chef AS builder
 COPY --from=planner /src/recipe.json recipe.json
+# The workspace's [patch.crates-io] points webrtc-dtls at vendor/; cargo
+# resolves the whole workspace graph (even for crates that don't use it),
+# so the patched source must exist before the recipe is cooked.
+COPY vendor/ vendor/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \

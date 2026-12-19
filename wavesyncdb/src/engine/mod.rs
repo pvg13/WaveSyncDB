@@ -299,6 +299,11 @@ pub struct EngineConfig {
     /// deterministically. Not a tuning knob.
     #[doc(hidden)]
     pub remote_apply_queue_capacity: usize,
+    /// UDP port of the opt-in WebRTC-direct listener that lets browser
+    /// peers connect without a relay circuit. `None` (default) = no
+    /// listener. Needs the `browser-listener` cargo feature; set via
+    /// `WaveSyncDbBuilder::with_browser_listener`.
+    pub browser_listener_port: Option<u16>,
 }
 
 /// Default for [`EngineConfig::remote_apply_queue_capacity`].
@@ -328,6 +333,7 @@ impl Default for EngineConfig {
             mailbox_enabled: true,
             mailbox_append_after: None,
             remote_apply_queue_capacity: REMOTE_APPLY_QUEUE_CAPACITY,
+            browser_listener_port: None,
         }
     }
 }
@@ -657,9 +663,10 @@ fn build_swarm(
     mdns_config: Option<mdns::Config>,
     keep_alive_interval: Duration,
     tcp_enabled: bool,
+    browser_cert: Option<crate::browser_listener::Certificate>,
 ) -> Result<libp2p::Swarm<WaveSyncBehaviour>, Box<dyn std::error::Error + Send + Sync>> {
     if tcp_enabled {
-        return build_swarm_with_tcp(keypair, mdns_config, keep_alive_interval);
+        return build_swarm_with_tcp(keypair, mdns_config, keep_alive_interval, browser_cert);
     }
     // QUIC-only (no TCP). Two reasons:
     //
@@ -685,6 +692,7 @@ fn build_swarm(
     let system_result = SwarmBuilder::with_existing_identity(keypair.clone())
         .with_tokio()
         .with_quic_config(tune_quic)
+        .with_other_transport(|key| crate::browser_listener::transport(key, browser_cert.clone()))?
         .with_dns();
 
     match system_result {
@@ -709,6 +717,7 @@ fn build_swarm(
             Ok(SwarmBuilder::with_existing_identity(keypair)
                 .with_tokio()
                 .with_quic_config(tune_quic)
+                .with_other_transport(|key| crate::browser_listener::transport(key, browser_cert))?
                 .with_dns_config(dns::ResolverConfig::google(), dns::ResolverOpts::default())
                 .with_relay_client(noise::Config::new, yamux::Config::default)?
                 .with_behaviour(move |key, relay_client| {
@@ -733,6 +742,7 @@ fn build_swarm_with_tcp(
     keypair: identity::Keypair,
     mdns_config: Option<mdns::Config>,
     keep_alive_interval: Duration,
+    browser_cert: Option<crate::browser_listener::Certificate>,
 ) -> Result<libp2p::Swarm<WaveSyncBehaviour>, Box<dyn std::error::Error + Send + Sync>> {
     use libp2p::tcp;
 
@@ -744,6 +754,7 @@ fn build_swarm_with_tcp(
             yamux::Config::default,
         )?
         .with_quic_config(tune_quic)
+        .with_other_transport(|key| crate::browser_listener::transport(key, browser_cert.clone()))?
         .with_dns();
 
     match system_result {
@@ -773,6 +784,7 @@ fn build_swarm_with_tcp(
                     yamux::Config::default,
                 )?
                 .with_quic_config(tune_quic)
+                .with_other_transport(|key| crate::browser_listener::transport(key, browser_cert))?
                 .with_dns_config(dns::ResolverConfig::google(), dns::ResolverOpts::default())
                 .with_relay_client(noise::Config::new, yamux::Config::default)?
                 .with_behaviour(move |key, relay_client| {
@@ -781,6 +793,38 @@ fn build_swarm_with_tcp(
                 .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(300)))
                 .build())
         }
+    }
+}
+
+/// Certificate for the opt-in browser (WebRTC-direct) listener, loaded from
+/// (or created in) `_wavesync_meta`. `None` when the listener is not
+/// configured, when the `browser-listener` feature is not compiled in, or
+/// when the certificate can't be loaded or stored. The last two are logged
+/// and the engine runs without the listener: browsers then reach this node
+/// through a relay circuit, as before.
+async fn browser_listener_certificate(
+    db: &DatabaseConnection,
+    config: &EngineConfig,
+) -> Option<crate::browser_listener::Certificate> {
+    config.browser_listener_port?;
+    #[cfg(feature = "browser-listener")]
+    {
+        match crate::browser_listener::load_or_create_certificate(db).await {
+            Ok(cert) => Some(cert),
+            Err(e) => {
+                tracing::warn!("browser listener disabled: WebRTC certificate unavailable: {e}");
+                None
+            }
+        }
+    }
+    #[cfg(not(feature = "browser-listener"))]
+    {
+        let _ = db;
+        tracing::warn!(
+            "browser listener requested but the `browser-listener` cargo feature is not \
+             enabled; browsers will reach this node only through a relay circuit"
+        );
+        None
     }
 }
 
@@ -815,11 +859,13 @@ async fn run_engine(
         None
     };
 
+    let browser_cert = browser_listener_certificate(&db, &config).await;
     let swarm = build_swarm(
         keypair.clone(),
         mdns_config,
         config.keep_alive_interval,
         config.tcp_enabled,
+        browser_cert,
     )?;
 
     let local_peer_id = keypair.public().to_peer_id();
@@ -1674,6 +1720,12 @@ impl EngineRunner {
             push_registered: !self.push_registered_topics.is_empty(),
             local_db_version: self.default_group().local_db_version,
             registry_ready: self.default_group().registry_is_ready,
+            browser_listen_addrs: self
+                .swarm
+                .listeners()
+                .filter(|a| crate::browser_listener::is_webrtc_direct(a))
+                .map(|a| format!("{a}/p2p/{}", self.local_peer_id))
+                .collect(),
         };
 
         *self.network_status.write().unwrap() = status;
@@ -2388,6 +2440,19 @@ impl EngineRunner {
         #[cfg(not(target_os = "ios"))]
         {
             self.listen_quic_unspecified()?;
+        }
+
+        // Opt-in browser (WebRTC-direct) listener. Non-fatal: a bind failure
+        // only means browsers keep using the relay circuit.
+        if let Some(port) = self.config.browser_listener_port
+            && cfg!(feature = "browser-listener")
+        {
+            for addr in crate::browser_listener::listen_addrs(port, self.config.ipv6) {
+                match self.swarm.listen_on(addr.clone()) {
+                    Ok(_) => tracing::info!("Browser listener: listening on {addr}"),
+                    Err(e) => tracing::warn!("Browser listener on {addr} failed (non-fatal): {e}"),
+                }
+            }
         }
 
         // If a relay server is configured, dial it. Set state to Connecting
@@ -3243,6 +3308,16 @@ impl EngineRunner {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
                 tracing::info!("Listening on {address:?}");
+                if crate::browser_listener::is_webrtc_direct(&address) {
+                    // Browser-dialable address (with its certhash): surface it
+                    // through `NetworkStatus::browser_listen_addrs` so apps can
+                    // hand it to browsers (invites, bootstrap lists).
+                    tracing::info!(
+                        "Browser listener address: {address}/p2p/{}",
+                        self.local_peer_id
+                    );
+                    self.update_network_status();
+                }
                 // If this is a relay circuit address, add it as external so
                 // rendezvous and identify advertise it to remote peers
                 if address
@@ -3575,6 +3650,9 @@ impl EngineRunner {
             }
             SwarmEvent::ExpiredListenAddr { address, .. } => {
                 tracing::warn!("Listen address expired: {address}");
+                if crate::browser_listener::is_webrtc_direct(&address) {
+                    self.update_network_status();
+                }
             }
             SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                 tracing::warn!("Outgoing connection error to {peer_id:?}: {error}");
