@@ -105,6 +105,10 @@ pub use ffi::wavesync_app_group_container;
 // Process-global registry of live sync nodes, keyed by canonical DB path.
 // Lets a push wake reuse the in-process engine instead of building a
 // duplicate-identity second one. See the module docs.
+// Opt-in mailbox host role (M2 item 9): serve `/wavesync/mailbox/1.0.0`
+// to other peers like the relay does.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mailbox_host;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod node_registry;
 #[cfg(not(target_arch = "wasm32"))]

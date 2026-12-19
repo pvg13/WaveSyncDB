@@ -203,16 +203,35 @@ impl EngineRunner {
             verified_peers: std::collections::HashSet::new(),
             pending_sync_peers: std::collections::HashMap::new(),
             pending_pushes: std::collections::BTreeMap::new(),
-            mailbox_cursor: mailbox_meta.cursor,
-            mailbox_epoch: mailbox_meta.epoch,
-            mailbox_acked_version: mailbox_meta.acked_version,
-            mailbox_unacked: std::collections::BTreeSet::new(),
-            mailbox_startup_healed: false,
-            mailbox_drain_in_flight: false,
-            mailbox_drain_applied: 0,
-            mailbox_heal: None,
+            mailbox_hosts: std::collections::HashMap::new(),
+            mailbox_legacy: Some(mailbox_meta),
+            mailbox_hosts_loaded: false,
+            mailbox_unloaded_min_write: None,
             mailbox_deferred: std::collections::HashMap::new(),
         };
+        // Load the group's persisted mailbox host rows off the loop; the
+        // mailbox paths for this group wait for `HostsLoaded`.
+        {
+            let db = group.db.clone();
+            let tx = self.mailbox_task_tx.clone();
+            let topic = effective_topic.clone();
+            tokio::spawn(async move {
+                let (rows, migrated) = match crate::shadow::get_mailbox_host_rows(&db).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!("failed to load mailbox host rows: {e}");
+                        (Vec::new(), false)
+                    }
+                };
+                let _ = tx
+                    .send(super::mailbox_manager::MailboxTaskMsg::HostsLoaded {
+                        effective_topic: topic,
+                        rows,
+                        migrated,
+                    })
+                    .await;
+            });
+        }
         self.groups.insert(effective_topic.clone(), group);
         tracing::info!("Joined sync group (effective topic {effective_topic})");
 
