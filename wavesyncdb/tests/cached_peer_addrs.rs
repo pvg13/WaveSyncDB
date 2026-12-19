@@ -302,7 +302,21 @@ async fn ipv6_listen_addresses_are_cached_and_redialed() {
     // First meeting: A bootstraps to B over [::1] (B on a fixed port).
     {
         let b = make_v6_peer(&url_b, &topic, 119, Some(port_b), None).await;
-        let b_id = b.network_status().local_peer_id.0.clone();
+        // The engine publishes its peer id with the first status update,
+        // which can land after `build()` returns; an empty id would make a
+        // bootstrap address A can never dial.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let b_id = loop {
+            let id = b.network_status().local_peer_id.0.clone();
+            if !id.is_empty() {
+                break id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "B never published its peer id"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         let boot = format!("/ip6/::1/udp/{port_b}/quic-v1/p2p/{b_id}");
         let a = make_v6_peer(&url_a, &topic, 0, None, Some(&boot)).await;
         insert_task(&a, "v6-before").await;
