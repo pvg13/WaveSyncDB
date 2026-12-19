@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- e2e (`tests-e2e/tests/relay_outage.rs`): relay single-point-of-failure
+  scenarios: relay killed after sync (open, cone and symmetric NAT), relay
+  killed plus an IP change, relay redeployed with a new identity key (pinned,
+  and with the new key as a fallback), members split across two relays, and
+  first contact with the relay down. Each asserts the desired outcome; those
+  that fail today are ignored with the milestone item expected to fix them.
+  The harness can now kill relays, replace the relay's identity, start extra
+  relays, give peers relay fallback lists, and move a peer to a new IP.
+
 ## v0.10.1 — 19/12/2026
 
 Crate versions: `wavesyncdb` 0.10.1, `wavesync_relay` 0.5.0,

@@ -11,6 +11,7 @@
 //! | `DB_URL` | yes | SeaORM-compatible SQLite URL |
 //! | `TOPIC` | yes | WaveSyncDB topic |
 //! | `RELAY_ADDR` | no | libp2p multiaddr of the relay |
+//! | `RELAY_FALLBACKS` | no | comma-separated fallback relay multiaddrs (`with_relay_fallbacks`) |
 //! | `PASSPHRASE` | no | enable HMAC + topic derivation |
 //! | `MDNS_ENABLED` | no | `false` disables mDNS (forces relay-only discovery) |
 //! | `SECONDARY_TOPIC` | no | join a second (non-default) group on this topic |
@@ -108,6 +109,14 @@ async fn main() -> Result<()> {
         builder = builder.with_relay_server(&addr);
     }
 
+    // Fallback relays, tried in rotation when the primary keeps failing.
+    if let Ok(list) = std::env::var("RELAY_FALLBACKS") {
+        let fallbacks: Vec<&str> = list.split(',').filter(|s| !s.is_empty()).collect();
+        if !fallbacks.is_empty() {
+            builder = builder.with_relay_fallbacks(fallbacks);
+        }
+    }
+
     // `MDNS_ENABLED=false` forces relay/rendezvous-only discovery — the
     // condition under which the secondary-group cookie bug surfaces (LAN
     // mDNS otherwise masks it by discovering peers directly).
@@ -189,8 +198,11 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn peers(State(s): State<AppState>) -> impl IntoResponse {
-    let n = s.db.network_status().connected_peers.len();
-    Json(serde_json::json!({"connected": n}))
+    let status = s.db.network_status();
+    Json(serde_json::json!({
+        "connected": status.connected_peers.len(),
+        "relay": format!("{:?}", status.relay_status),
+    }))
 }
 
 async fn diagnostics(State(s): State<AppState>) -> impl IntoResponse {

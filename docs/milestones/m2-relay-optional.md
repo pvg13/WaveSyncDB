@@ -58,6 +58,49 @@ Other structural facts:
   - `split_relays`.
 - Record the baseline in this doc. This is the M2 equivalent of M1's P0, and it decides the order of Phase 2.
 
+**Done (2026-12-19) — as built.** `tests-e2e/tests/relay_outage.rs` holds seven
+scenarios. Each one asserts the *desired* outcome, and the ones that fail today
+are `#[ignore]`d with the phase item expected to fix them. All of them run
+`without_mdns()`. Each prints a per-phase table, and `zz_relay_outage_baseline_report`
+prints all the tables together. Run them with
+`cargo test -p wavesyncdb-e2e --test relay_outage -- --include-ignored --test-threads=1 --nocapture`.
+
+The harness gained these controls:
+- SIGKILL a relay (`kill_relay`, `kill_extra_relay`);
+- redeploy the primary relay under a new key on the same host (`replace_relay_identity`);
+- extra relays (`with_extra_relays`) and per-peer relay lists (`add_peer_with_relays` → `RELAY_ADDR` + `RELAY_FALLBACKS`);
+- relay dead before peers boot (`with_relay_down_at_start`);
+- restart peers on the same DB with their IPs pinned (`restart_peers_and_wait`);
+- move a peer to a new IP (`move_peer_to_new_ip`).
+
+Without the pinning, Docker hands a restarted peer whatever address is free, often the killed relay's, so a plain restart would silently become an IP change.
+
+Baseline: two full runs, identical pass/fail both times. Times are from the second run. "Cone" is `PortRestrictedConeAutoNATOk`. "Window" is 60 s, or 90 s for the failover phases.
+
+| Scenario | Phase | Today | Time | Notes |
+|---|---|---|---|---|
+| `outage_after_sync_open` | relay killed, live session | PASS | 52 ms | existing direct connection survives |
+| | both restarted, relay down | **FAIL** | — | same IPs; both peers dial their cached address and get no connection |
+| `outage_after_sync_cone` | relay killed, live session | PASS | 52 ms | DCUtR or cross-dial had already gone direct |
+| | both restarted, relay down | **FAIL** | — | same as open |
+| `outage_after_sync_symmetric` (+ always-on public member carol) | relay killed, live session | PASS | 1.3 s (13.8 s in run 1) | A→carol→B: B's catch-up with carol carries A's change |
+| | both restarted, relay down | PASS | 2.3 s | both redial carol's cached address (carol did not restart, so its port is unchanged) |
+| `outage_ip_change` (alice public, bob cone; bob changes IP while the relay is down) | alice→bob | PASS | 10.3 s | bob redials alice's cached address |
+| | bob→alice | PASS | 52 ms | |
+| `relay_replaced_pinned` (cone, relay re-keyed while both apps closed, old key pinned) | reopen, write | **FAIL** | — | no relay; cached addresses are stale |
+| `relay_replaced_fallback` (symmetric, new key pre-configured as fallback) | live session | **FAIL** | 90 s | both stuck in `Connecting`: never failed over |
+| `split_relays` (cone; A: relay0→relay1, B: relay1→relay0) | split, both relays up | **FAIL** | 60 s | both `Listening` on their own relay; they never meet |
+| | B's primary killed | **FAIL** | 90 s | B stuck in `Connecting`: never failed over to relay0 |
+| `first_contact_relay_down` (no NAT, never met) | first write | **FAIL** | 60 s | expected: no source for the address |
+
+What the baseline says:
+1. **Live sessions survive a relay death on every NAT class** when a direct path existed (cone, open) or a reachable third member exists (symmetric). The relay is not on the data path once peers are connected.
+2. **The weak point is the restart.** Two peers that restart while the relay is down never find each other again, even on open, same-IP addresses. The engine listens on `/udp/0`, so the QUIC port changes on every start and every cached address is stale. Phase 1 item 1 must therefore also **persist and reuse the listen port**. Caching listen addresses instead of remote endpoints is not enough on its own. The passing scenarios all had one side that did not restart (carol) or did not change its port (alice in `outage_ip_change`).
+3. **Relay fallback is broken with exactly one fallback.** This is a bug, not just a missing feature. `maybe_reconnect_relay` rotates after every 4 failed ticks, but once the retry count is at least 3 it dials only every 8th tick. Every dial therefore lands after an even number of rotations, which is always the primary. `relay_replaced_fallback` and the failover phase of `split_relays` both stayed in `Connecting` for 90 s. The fix is tiny (rotate on the dial cadence, or rotate *after* a failed dial), but Phase 0 makes no product change. Fix it in Phase 1 item 3, or earlier as a patch.
+4. Transitive delivery through an always-on member already works through catch-up. Phase 2 item 8 (gossip) speeds this up (1.3–13.8 s today, bounded by the 2 s catch-up interval and connection setup), and is not a prerequisite for it.
+
+Order implied for Phase 1: item 1 with a stable listen port (fixes 3 of the 6 failing scenarios), then item 3 plus the rotation fix (2 more), then item 4 (first contact; the test must then pass the invite addresses).
+
 ### Phase 1: quick wins (no wire change, additive config; ships as 0.11.x minor)
 1. **Cache dialable addresses.** Store each peer's identify-reported *listen* addresses and its observed external addresses, tagged by kind (direct / via relay X), instead of the remote endpoint.
    - Pre-dial direct addresses first. Keep circuit addresses per relay.

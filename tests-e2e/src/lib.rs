@@ -371,12 +371,12 @@ pub enum NatProfile {
 
 impl NatProfile {
     /// Build the iptables command sequence applying this profile.
-    /// `autonat_server_ip` is whitelisted for unsolicited inbound when
-    /// the variant requires it
-    /// ([`NatProfile::PortRestrictedConeAutoNATOk`]); ignored for
-    /// variants that don't need an AutoNAT exception.
-    /// Returns an empty list for [`NatProfile::Open`].
-    fn iptables_argvs(&self, autonat_server_ip: Option<&str>) -> Vec<Vec<String>> {
+    /// Every IP in `autonat_server_ips` (the relays — each one is also an
+    /// AutoNAT server) is whitelisted for unsolicited inbound when the
+    /// variant requires it ([`NatProfile::PortRestrictedConeAutoNATOk`],
+    /// [`NatProfile::SymmetricNat`]); ignored for variants that don't need
+    /// an AutoNAT exception. Returns an empty list for [`NatProfile::Open`].
+    fn iptables_argvs(&self, autonat_server_ips: &[String]) -> Vec<Vec<String>> {
         let conntrack_accept = argv(&[
             "iptables",
             "-A",
@@ -398,7 +398,7 @@ impl NatProfile {
             }
             NatProfile::PortRestrictedConeAutoNATOk => {
                 let mut rules = vec![conntrack_accept, lo_accept, tcp_accept];
-                if let Some(ip) = autonat_server_ip {
+                for ip in autonat_server_ips {
                     // Whitelist before the catch-all UDP DROP so this
                     // rule wins for the autonat server's verification
                     // dials. Without an IP supplied, this variant
@@ -410,7 +410,7 @@ impl NatProfile {
             }
             NatProfile::SymmetricNat => {
                 let mut rules = vec![conntrack_accept, lo_accept, tcp_accept];
-                if let Some(ip) = autonat_server_ip {
+                for ip in autonat_server_ips {
                     rules.push(argv(&["iptables", "-A", "INPUT", "-s", ip, "-j", "ACCEPT"]));
                 }
                 rules.push(udp_drop);
@@ -461,6 +461,21 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
+/// Which relay a peer is configured to use (one entry of its relay list:
+/// the first entry becomes `RELAY_ADDR`, the rest `RELAY_FALLBACKS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaySlot {
+    /// Relay container `i` with its own identity. `0` is the primary relay
+    /// every harness starts; `1..` exist when the harness was built with
+    /// [`WaveSyncE2eHarness::with_extra_relays`].
+    Relay(usize),
+    /// The primary relay's host name, pinned to its pre-generated
+    /// *replacement* identity — the PeerId the primary will have after
+    /// [`RunningHarness::replace_relay_identity`]. Lets a scenario configure
+    /// the "new key" as a fallback before the operator rotates it.
+    PrimaryReplacement,
+}
+
 /// Builder for an end-to-end harness.
 #[derive(Default)]
 pub struct WaveSyncE2eHarness {
@@ -491,6 +506,14 @@ pub struct WaveSyncE2eHarness {
     /// of the fixed set. The peer analogue of `relay_env` (e.g.
     /// `MAILBOX_APPEND_AFTER_SECS` for the #107 dial scenarios).
     peer_env: Vec<(String, String)>,
+    /// Number of additional relay containers (`relay1-…`, `relay2-…`)
+    /// started next to the primary. Each has its own identity. Peers only
+    /// use them if their relay list names them ([`Self::add_peer_with_relays`]).
+    extra_relays: usize,
+    /// Kill the primary relay right after it is up, before any peer starts
+    /// (first-contact-without-relay scenarios). The relay still gets an IP
+    /// and a PeerId, so peers are configured exactly as usual.
+    relay_down_at_start: bool,
 }
 
 /// Configuration for a single peer in the harness.
@@ -501,6 +524,9 @@ pub struct PeerSpec {
     pub netem: Option<NetemProfile>,
     /// Per-peer NAT override. `None` ⇒ use the harness default.
     pub nat: Option<NatProfile>,
+    /// Relay list (primary first, then fallbacks). `None` ⇒ the primary
+    /// relay only (today's behaviour).
+    pub relays: Option<Vec<RelaySlot>>,
 }
 
 impl WaveSyncE2eHarness {
@@ -518,6 +544,8 @@ impl WaveSyncE2eHarness {
             secondary_group: None,
             relay_env: Vec::new(),
             peer_env: Vec::new(),
+            extra_relays: 0,
+            relay_down_at_start: false,
         }
     }
 
@@ -540,6 +568,7 @@ impl WaveSyncE2eHarness {
             passphrase,
             netem: None,
             nat: None,
+            relays: None,
         });
         self
     }
@@ -555,6 +584,7 @@ impl WaveSyncE2eHarness {
             passphrase,
             netem: Some(profile),
             nat: None,
+            relays: None,
         });
         self
     }
@@ -570,7 +600,45 @@ impl WaveSyncE2eHarness {
             passphrase,
             netem: None,
             nat: Some(nat),
+            relays: None,
         });
+        self
+    }
+
+    /// Add a peer with an explicit NAT profile and an explicit relay list:
+    /// `relays[0]` is its primary (`with_relay_server`), the rest are its
+    /// fallbacks (`with_relay_fallbacks`). Slots naming an extra relay need
+    /// [`Self::with_extra_relays`].
+    pub fn add_peer_with_relays(
+        mut self,
+        name: impl Into<String>,
+        nat: NatProfile,
+        relays: Vec<RelaySlot>,
+    ) -> Self {
+        assert!(!relays.is_empty(), "a relay list needs a primary");
+        let name = name.into();
+        let passphrase = self.passphrase.clone();
+        self.peers.push(PeerSpec {
+            name,
+            passphrase,
+            netem: None,
+            nat: Some(nat),
+            relays: Some(relays),
+        });
+        self
+    }
+
+    /// Start `n` additional relay containers next to the primary, each with
+    /// its own identity (split-relay / multi-relay scenarios).
+    pub fn with_extra_relays(mut self, n: usize) -> Self {
+        self.extra_relays = n;
+        self
+    }
+
+    /// Kill the primary relay before any peer starts. Peers are still
+    /// configured with its address; they just never reach it.
+    pub fn with_relay_down_at_start(mut self) -> Self {
+        self.relay_down_at_start = true;
         self
     }
 
@@ -641,74 +709,83 @@ impl WaveSyncE2eHarness {
         // UUID so concurrent cargo-test invocations never collide.
         let suffix = Uuid::new_v4().simple().to_string();
 
-        // 1. Generate the relay's libp2p identity up-front so every peer
+        // 1. Generate every relay's libp2p identity up-front so every peer
         //    can dial `/dns4/<relay-host>/udp/4001/quic-v1/p2p/<peer-id>`
-        //    without a runtime discovery step.
-        let relay_keypair = Keypair::generate_ed25519();
-        let relay_peer_id = relay_keypair.public().to_peer_id();
-        let relay_identity_b64 = B64.encode(
-            relay_keypair
-                .to_protobuf_encoding()
-                .context("encode keypair")?,
-        );
+        //    without a runtime discovery step. Index 0 is the primary
+        //    relay; `replacement` is the identity the primary takes on in
+        //    `replace_relay_identity` (pre-generated so a peer can be
+        //    configured with it as a fallback).
+        let relay_count = 1 + self.extra_relays;
+        let mut relay_identities = Vec::with_capacity(relay_count);
+        for _ in 0..relay_count {
+            relay_identities.push(RelayIdentity::generate()?);
+        }
+        let replacement_identity = RelayIdentity::generate()?;
 
         // 2. Per-harness Docker network.
         let net_name = format!("wavesync-e2e-{suffix}");
 
-        // 3. Start the relay. The peers dial it by container hostname,
+        // 3. Start the relays. The peers dial them by container hostname,
         //    which Docker's embedded DNS resolves on the bridge network.
-        //    Use a "relay-<suffix>" hostname so concurrent harnesses
-        //    don't fight over the name.
-        let relay_host = format!("relay-{suffix}");
-        let relay_external = format!("/dns4/{relay_host}/udp/{}/quic-v1", RELAY_QUIC_PORT);
-        let mut relay_img = GenericImage::new(
-            RELAY_IMAGE.split(':').next().unwrap(),
-            RELAY_IMAGE.split(':').nth(1).unwrap(),
-        )
-        .with_exposed_port(RELAY_QUIC_PORT.udp())
-        .with_exposed_port(RELAY_METRICS_PORT.tcp())
-        // The relay logs via tracing_subscriber::fmt(), which writes to
-        // STDOUT (the pre-tracing env_logger wrote to stderr — waiting
-        // on the wrong stream times out container startup at 60s).
-        .with_wait_for(WaitFor::message_on_stdout("Listening on"))
-        .with_env_var("IDENTITY_KEYPAIR", &relay_identity_b64)
-        .with_env_var("EXTERNAL_ADDRESS", &relay_external)
-        .with_env_var("RUST_LOG", "info")
-        .with_env_var("METRICS_ADDR", "0.0.0.0:9464");
-        for (key, value) in &self.relay_env {
-            relay_img = relay_img.with_env_var(key.clone(), value.clone());
+        //    Use "relay-<suffix>" (primary) / "relay<i>-<suffix>" hostnames
+        //    so concurrent harnesses don't fight over the names.
+        let relay_hosts: Vec<String> = (0..relay_count)
+            .map(|i| {
+                if i == 0 {
+                    format!("relay-{suffix}")
+                } else {
+                    format!("relay{i}-{suffix}")
+                }
+            })
+            .collect();
+        let mut relay_containers = Vec::with_capacity(relay_count);
+        for (host, identity) in relay_hosts.iter().zip(&relay_identities) {
+            relay_containers.push(
+                start_relay_container(host, &identity.keypair_b64, &net_name, &self.relay_env)
+                    .await?,
+            );
         }
-        let relay = relay_img
-            .with_network(&net_name)
-            .with_container_name(&relay_host)
-            .start()
-            .await
-            .context("start relay container")?;
-
-        let relay_addr = format!(
-            "/dns4/{relay_host}/udp/{}/quic-v1/p2p/{}",
-            RELAY_QUIC_PORT, relay_peer_id
-        );
 
         // 3b. If any peer's effective NAT profile needs to whitelist
-        //     the AutoNAT server, resolve the relay's bridge IP now.
-        //     The relay also acts as the AutoNAT server in our setup
+        //     the AutoNAT server, resolve the relays' bridge IPs now.
+        //     Each relay also acts as an AutoNAT server in our setup
         //     (via libp2p autonat::v2::server, transitively).
         let any_needs_autonat_whitelist = self
             .peers
             .iter()
             .map(|s| s.nat.unwrap_or(self.default_nat))
             .any(|n| n.needs_autonat_whitelist());
-        let autonat_server_ip = if any_needs_autonat_whitelist {
-            let ip = relay
-                .get_bridge_ip_address()
+        let mut autonat_server_ips = Vec::new();
+        if any_needs_autonat_whitelist {
+            for relay in &relay_containers {
+                let ip = relay
+                    .get_bridge_ip_address()
+                    .await
+                    .context("resolve relay bridge IP for AutoNAT whitelist")?
+                    .to_string();
+                eprintln!("[harness] AutoNAT whitelist: relay bridge IP {ip}");
+                autonat_server_ips.push(ip);
+            }
+        }
+
+        // 3c. First-contact-without-relay scenarios: the primary relay is
+        //     configured everywhere but dead before any peer boots.
+        if self.relay_down_at_start {
+            docker()?
+                .kill_container(relay_containers[0].id(), None)
                 .await
-                .context("resolve relay bridge IP for AutoNAT whitelist")?
-                .to_string();
-            eprintln!("[harness] PortRestrictedConeAutoNATOk: whitelisting relay bridge IP {ip}");
-            Some(ip)
-        } else {
-            None
+                .context("kill relay before peers start")?;
+        }
+
+        let relay_addr_of = |slot: RelaySlot| -> String {
+            match slot {
+                RelaySlot::Relay(i) => {
+                    relay_multiaddr(&relay_hosts[i], &relay_identities[i].peer_id)
+                }
+                RelaySlot::PrimaryReplacement => {
+                    relay_multiaddr(&relay_hosts[0], &replacement_identity.peer_id)
+                }
+            }
         };
 
         // 4. Start each peer with a suffixed container name so
@@ -730,7 +807,6 @@ impl WaveSyncE2eHarness {
             .with_env_var("BIND_ADDR", format!("0.0.0.0:{}", PEER_HTTP_PORT))
             .with_env_var("DB_URL", "sqlite:/data/peer.db?mode=rwc")
             .with_env_var("TOPIC", &self.topic)
-            .with_env_var("RELAY_ADDR", &relay_addr)
             .with_env_var(
                 "RUST_LOG",
                 "info,wavesyncdb::engine::mailbox_manager=debug,libp2p_swarm=warn",
@@ -740,6 +816,20 @@ impl WaveSyncE2eHarness {
 
             if let Some(ref p) = spec.passphrase {
                 img = img.with_env_var("PASSPHRASE", p.clone());
+            }
+
+            let relay_list = spec
+                .relays
+                .clone()
+                .unwrap_or_else(|| vec![RelaySlot::Relay(0)]);
+            img = img.with_env_var("RELAY_ADDR", relay_addr_of(relay_list[0]));
+            if relay_list.len() > 1 {
+                let fallbacks = relay_list[1..]
+                    .iter()
+                    .map(|slot| relay_addr_of(*slot))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                img = img.with_env_var("RELAY_FALLBACKS", fallbacks);
             }
 
             for (key, value) in &self.peer_env {
@@ -775,7 +865,7 @@ impl WaveSyncE2eHarness {
             // which the post-start exec never did.
             if effective_nat != NatProfile::Open {
                 let rules = effective_nat
-                    .iptables_argvs(autonat_server_ip.as_deref())
+                    .iptables_argvs(&autonat_server_ips)
                     .into_iter()
                     .map(|argv| argv[1..].join(" "))
                     .collect::<Vec<_>>()
@@ -815,11 +905,18 @@ impl WaveSyncE2eHarness {
             });
         }
 
+        let mut relay_containers = relay_containers.into_iter();
+        let relay = relay_containers.next().expect("primary relay");
         Ok(RunningHarness {
             relay,
+            extra_relays: relay_containers.collect(),
             peers,
             net_name,
             topic: self.topic,
+            relay_hosts,
+            relay_identities,
+            replacement_identity,
+            relay_env: self.relay_env,
         })
     }
 }
@@ -827,10 +924,74 @@ impl WaveSyncE2eHarness {
 /// Live harness instance. Drops tear down all containers (testcontainers
 /// owns the lifecycle).
 pub struct RunningHarness {
+    /// The primary relay (slot `RelaySlot::Relay(0)`).
     pub relay: ContainerAsync<GenericImage>,
+    /// Extra relays from `with_extra_relays` (`RelaySlot::Relay(1..)`).
+    pub extra_relays: Vec<ContainerAsync<GenericImage>>,
     peers: Vec<RunningPeer>,
     pub net_name: String,
     pub topic: String,
+    /// Host name of every relay, index = `RelaySlot::Relay(i)`.
+    relay_hosts: Vec<String>,
+    relay_identities: Vec<RelayIdentity>,
+    replacement_identity: RelayIdentity,
+    relay_env: Vec<(String, String)>,
+}
+
+/// A relay's libp2p identity, as the relay container (base64 protobuf
+/// keypair) and the peers (PeerId string) consume it.
+#[derive(Clone)]
+struct RelayIdentity {
+    keypair_b64: String,
+    peer_id: String,
+}
+
+impl RelayIdentity {
+    fn generate() -> Result<Self> {
+        let keypair = Keypair::generate_ed25519();
+        Ok(Self {
+            peer_id: keypair.public().to_peer_id().to_string(),
+            keypair_b64: B64.encode(keypair.to_protobuf_encoding().context("encode keypair")?),
+        })
+    }
+}
+
+fn relay_multiaddr(host: &str, peer_id: &str) -> String {
+    format!("/dns4/{host}/udp/{RELAY_QUIC_PORT}/quic-v1/p2p/{peer_id}")
+}
+
+/// Start one relay container on `net_name`, reachable by Docker DNS as
+/// `host`, with the given identity.
+async fn start_relay_container(
+    host: &str,
+    identity_b64: &str,
+    net_name: &str,
+    relay_env: &[(String, String)],
+) -> Result<ContainerAsync<GenericImage>> {
+    let relay_external = format!("/dns4/{host}/udp/{RELAY_QUIC_PORT}/quic-v1");
+    let mut relay_img = GenericImage::new(
+        RELAY_IMAGE.split(':').next().unwrap(),
+        RELAY_IMAGE.split(':').nth(1).unwrap(),
+    )
+    .with_exposed_port(RELAY_QUIC_PORT.udp())
+    .with_exposed_port(RELAY_METRICS_PORT.tcp())
+    // The relay logs via tracing_subscriber::fmt(), which writes to
+    // STDOUT (the pre-tracing env_logger wrote to stderr — waiting
+    // on the wrong stream times out container startup at 60s).
+    .with_wait_for(WaitFor::message_on_stdout("Listening on"))
+    .with_env_var("IDENTITY_KEYPAIR", identity_b64)
+    .with_env_var("EXTERNAL_ADDRESS", &relay_external)
+    .with_env_var("RUST_LOG", "info")
+    .with_env_var("METRICS_ADDR", "0.0.0.0:9464");
+    for (key, value) in relay_env {
+        relay_img = relay_img.with_env_var(key.clone(), value.clone());
+    }
+    relay_img
+        .with_network(net_name)
+        .with_container_name(host)
+        .start()
+        .await
+        .with_context(|| format!("start relay container {host}"))
 }
 
 pub struct RunningPeer {
@@ -1013,6 +1174,225 @@ impl RunningHarness {
             .await
             .context("start relay container")
     }
+}
+
+/// Relay-outage / replacement / IP-change controls (M2 phase 0 scenarios).
+impl RunningHarness {
+    /// SIGKILL the primary relay: no graceful close, no goodbye frames —
+    /// the "relay host died" case. Peers find out by idle timeout / failed
+    /// redials, exactly as they would in the field.
+    pub async fn kill_relay(&self) -> Result<()> {
+        docker()?
+            .kill_container(self.relay.id(), None)
+            .await
+            .context("kill relay container")
+    }
+
+    /// SIGKILL extra relay `i` (`RelaySlot::Relay(i)`, `i >= 1`).
+    pub async fn kill_extra_relay(&self, i: usize) -> Result<()> {
+        let c = self
+            .extra_relays
+            .get(i - 1)
+            .with_context(|| format!("no extra relay {i}"))?;
+        docker()?
+            .kill_container(c.id(), None)
+            .await
+            .with_context(|| format!("kill relay {i}"))
+    }
+
+    /// The multiaddr a peer would be configured with for `slot`.
+    pub fn relay_addr(&self, slot: RelaySlot) -> String {
+        match slot {
+            RelaySlot::Relay(i) => {
+                relay_multiaddr(&self.relay_hosts[i], &self.relay_identities[i].peer_id)
+            }
+            RelaySlot::PrimaryReplacement => {
+                relay_multiaddr(&self.relay_hosts[0], &self.replacement_identity.peer_id)
+            }
+        }
+    }
+
+    /// Replace the primary relay with a fresh one on the SAME host name but
+    /// a NEW identity key (the pre-generated `RelaySlot::PrimaryReplacement`
+    /// identity) — an operator redeploying the relay without its key. The old
+    /// container is killed and removed; peers that pin the old PeerId now
+    /// fail the Noise handshake against the same DNS name.
+    ///
+    /// Note: the replacement usually gets a different bridge IP, so NAT'd
+    /// peers' AutoNAT whitelist (rendered at their boot) no longer covers it
+    /// until they restart; the relay's circuit service is unaffected.
+    pub async fn replace_relay_identity(&mut self) -> Result<()> {
+        let docker = docker()?;
+        let old_id = self.relay.id().to_string();
+        let _ = docker.kill_container(&old_id, None).await;
+        docker
+            .remove_container(
+                &old_id,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    link: false,
+                }),
+            )
+            .await
+            .context("remove old relay container")?;
+        let new_relay = start_relay_container(
+            &self.relay_hosts[0],
+            &self.replacement_identity.keypair_b64,
+            &self.net_name,
+            &self.relay_env,
+        )
+        .await
+        .context("start replacement relay")?;
+        // The old handle's Drop will try to remove an already-removed
+        // container; testcontainers only logs that.
+        drop(std::mem::replace(&mut self.relay, new_relay));
+        self.relay_identities[0] = self.replacement_identity.clone();
+        Ok(())
+    }
+
+    /// Stop every named peer (in parallel — each stop can take the full
+    /// SIGTERM grace period), then start them all, refresh their host
+    /// ports and wait for HTTP. Same `/data` volume, so this is an engine
+    /// restart on the same database: the "both apps were closed" case.
+    ///
+    /// Each peer keeps its bridge IP: a stopped container releases its
+    /// address, and Docker freely hands it to whichever container starts
+    /// next (e.g. a peer taking a killed relay's address), which would turn
+    /// a plain restart into an unintended IP change. The harness re-attaches
+    /// every stopped peer with its old address pinned before starting it.
+    pub async fn restart_peers_and_wait(
+        &mut self,
+        names: &[&str],
+        timeout: Duration,
+    ) -> Result<()> {
+        let mut ips = Vec::with_capacity(names.len());
+        for n in names {
+            ips.push(self.peer_ip(n).await?);
+        }
+        let stops = names.iter().map(|n| {
+            let id = self.peer(n).container.id().to_string();
+            let name = n.to_string();
+            async move {
+                docker()?
+                    .stop_container(&id, None)
+                    .await
+                    .with_context(|| format!("stop container for peer {name}"))
+            }
+        });
+        for r in futures_join_all(stops).await {
+            r?;
+        }
+        for (n, ip) in names.iter().zip(&ips) {
+            self.reattach_with_ip(n, *ip).await?;
+        }
+        for n in names {
+            self.peer(n).start().await?;
+        }
+        for n in names {
+            let peer = self.peer_mut(n);
+            peer.refresh_base_url().await?;
+            peer.wait_http_ready(timeout).await?;
+        }
+        Ok(())
+    }
+
+    /// Bridge IPv4 address of a peer's container on the harness network.
+    pub async fn peer_ip(&self, name: &str) -> Result<std::net::Ipv4Addr> {
+        container_ip(self.peer(name).container.id(), &self.net_name).await
+    }
+
+    /// Detach a STOPPED peer from the harness network and re-attach it with
+    /// `ip` pinned, so its next start comes up on exactly that address.
+    async fn reattach_with_ip(&self, name: &str, ip: std::net::Ipv4Addr) -> Result<()> {
+        use bollard::models::{
+            EndpointIpamConfig, EndpointSettings, NetworkConnectRequest, NetworkDisconnectRequest,
+        };
+        let docker = docker()?;
+        let id = self.peer(name).container.id().to_string();
+        docker
+            .disconnect_network(
+                &self.net_name,
+                NetworkDisconnectRequest {
+                    container: id.clone(),
+                    force: Some(true),
+                },
+            )
+            .await
+            .with_context(|| format!("disconnect peer {name} from network"))?;
+        docker
+            .connect_network(
+                &self.net_name,
+                NetworkConnectRequest {
+                    container: id,
+                    endpoint_config: Some(EndpointSettings {
+                        ipam_config: Some(EndpointIpamConfig {
+                            ipv4_address: Some(ip.to_string()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .with_context(|| format!("re-attach peer {name} with IP {ip}"))
+    }
+
+    /// Restart a peer on a NEW bridge IP (the "phone switched networks"
+    /// case): stop, detach from the harness network, re-attach with an
+    /// explicit address 100 above the old one, start, refresh, wait for
+    /// HTTP. Same database. Docker would otherwise hand the same address
+    /// back on a plain reconnect. Returns `(old_ip, new_ip)`.
+    pub async fn move_peer_to_new_ip(
+        &mut self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+        let id = self.peer(name).container.id().to_string();
+        let old_ip = container_ip(&id, &self.net_name).await?;
+        let new_ip = std::net::Ipv4Addr::from(u32::from(old_ip) + 100);
+        self.peer(name).stop().await?;
+        self.reattach_with_ip(name, new_ip).await?;
+        self.peer(name).start().await?;
+        let peer = self.peer_mut(name);
+        peer.refresh_base_url().await?;
+        peer.wait_http_ready(timeout).await?;
+        let actual = container_ip(&id, &self.net_name).await?;
+        if actual == old_ip {
+            bail!("peer {name} came back on its old IP {old_ip}");
+        }
+        Ok((old_ip, actual))
+    }
+}
+
+/// Await every future, in parallel, preserving order. (Tiny stand-in for
+/// `futures::future::join_all`, to avoid a dependency for one call site.)
+async fn futures_join_all<F, T>(futs: impl IntoIterator<Item = F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handles: Vec<_> = futs.into_iter().map(tokio::spawn).collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        out.push(h.await.expect("join task"));
+    }
+    out
+}
+
+async fn container_ip(id: &str, net_name: &str) -> Result<std::net::Ipv4Addr> {
+    let info = docker()?
+        .inspect_container(id, None)
+        .await
+        .context("inspect container")?;
+    let ip = info
+        .network_settings
+        .and_then(|n| n.networks)
+        .and_then(|mut nets| nets.remove(net_name))
+        .and_then(|ep| ep.ip_address)
+        .filter(|ip| !ip.is_empty())
+        .with_context(|| format!("container {id} has no IP on {net_name}"))?;
+    ip.parse().with_context(|| format!("parse IP {ip}"))
 }
 
 /// Emit one machine-greppable measurement line. Grep test output for
@@ -1270,6 +1650,19 @@ impl RunningPeer {
             .connected)
     }
 
+    /// The engine's relay state (`Debug` of `RelayStatus`, e.g.
+    /// `Listening { .. }` / `Connecting`), for scenario reports.
+    pub async fn relay_status(&self) -> Result<String> {
+        Ok(http_client()
+            .get(format!("{}/peers", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<PeersResponse>()
+            .await?
+            .relay)
+    }
+
     /// Snapshot of the engine's diagnostics counters at this peer.
     /// Returns the wire-compatible JSON representation; we re-parse it
     /// as a typed value so scenarios can assert on specific counters.
@@ -1365,6 +1758,10 @@ pub struct Task {
 #[derive(Debug, Deserialize)]
 struct PeersResponse {
     connected: usize,
+    /// `Debug` rendering of the engine's `RelayStatus`. Absent on test-peer
+    /// images built before the field existed.
+    #[serde(default)]
+    relay: String,
 }
 
 /// Outcome of a simulated push wake (`POST /push_wake`). `result` mirrors
