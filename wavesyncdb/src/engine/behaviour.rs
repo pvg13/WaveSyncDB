@@ -46,6 +46,11 @@ mod derived {
         /// on networks without UPnP/PCP support (CGNAT, enterprise, etc.).
         /// Disabled in tests via `Toggle::from(None)`.
         pub upnp: Toggle<upnp::tokio::Behaviour>,
+        /// Opt-in AutoNAT v2 server (`with_autonat_server`): lets other
+        /// peers test their reachability against us instead of only against
+        /// the relay. Empty by default; installed right after the swarm is
+        /// built, before any connection exists.
+        pub autonat_server: Toggle<autonat::v2::server::Behaviour>,
     }
 }
 pub use derived::{WaveSyncBehaviour, WaveSyncBehaviourEvent};
@@ -182,6 +187,7 @@ impl WaveSyncBehaviour {
             auth: auth_behaviour,
             auth_result: auth_result_behaviour,
             upnp: upnp_behaviour,
+            autonat_server: Toggle::from(None),
         }
     }
 }

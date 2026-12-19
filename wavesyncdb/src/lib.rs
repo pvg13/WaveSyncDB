@@ -41,6 +41,7 @@
 // shared with browser builds.
 pub mod auth;
 pub mod conflict;
+pub mod hints;
 pub(crate) mod mailbox_seal;
 pub mod messages;
 pub mod network_status;
@@ -145,11 +146,14 @@ pub use auth::GroupKey;
 pub use connection::{SchemaBuilder, SyncConfig, WaveSyncDb, WaveSyncDbBuilder, WaveSyncNode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::EngineCommand;
+pub use hints::{PeerHints, PeerHintsError};
 pub use messages::{
     AppId, ChangeNotification, ChangeSource, ColumnChange, ColumnName, DeletePolicy, HmacTag,
     NodeId, PrimaryKey, SyncChangeset, TableName, TopicString, WriteKind,
 };
-pub use network_status::{NatStatus, NetworkEvent, NetworkStatus, PeerId, PeerInfo, RelayStatus};
+pub use network_status::{
+    NatStatus, NetworkEvent, NetworkStatus, PeerId, PeerInfo, RelayInfo, RelayStatus,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use notify::{Notification, NotifyEntityInfo, SyncEvent, SyncNotify};
 pub use registry::EntityScope;

@@ -211,6 +211,13 @@ pub(crate) struct Counters {
     /// means catch-up is asking but never landing (drops, HMAC failures, or
     /// nothing new to fetch).
     pub catchup_responses_applied: AtomicU64,
+    /// Times a secondary relay was promoted to primary because the primary
+    /// dropped while the secondary held a connection (multi-homing
+    /// failover; see `with_max_active_relays`).
+    pub relay_failovers: AtomicU64,
+    /// AutoNAT v2 dial-back probes this node answered for other peers
+    /// (only with `with_autonat_server(true)`).
+    pub autonat_probes_served: AtomicU64,
 
     /// Per-bucket counts for catch-up (version-vector) round-trip latency.
     /// Each observation increments exactly ONE bucket — the smallest threshold
@@ -284,6 +291,8 @@ impl Counters {
             mailbox_appends_skipped: self.mailbox_appends_skipped.load(Ordering::Relaxed),
             catchup_rounds: self.catchup_rounds.load(Ordering::Relaxed),
             catchup_responses_applied: self.catchup_responses_applied.load(Ordering::Relaxed),
+            relay_failovers: self.relay_failovers.load(Ordering::Relaxed),
+            autonat_probes_served: self.autonat_probes_served.load(Ordering::Relaxed),
             sync_rtt_histogram: self.sync_rtt_histogram(),
         }
     }
@@ -348,6 +357,12 @@ pub struct Snapshot {
     /// See [`Counters::catchup_responses_applied`].
     #[serde(default)]
     pub catchup_responses_applied: u64,
+    /// See [`Counters::relay_failovers`].
+    #[serde(default)]
+    pub relay_failovers: u64,
+    /// See [`Counters::autonat_probes_served`].
+    #[serde(default)]
+    pub autonat_probes_served: u64,
     /// Catch-up round-trip-time histogram as `(le_ms, count)` pairs,
     /// `u64::MAX` marking the `+Inf` overflow bucket. Each count is the number
     /// of observations in that bucket. To get Prometheus-style cumulative 'le'

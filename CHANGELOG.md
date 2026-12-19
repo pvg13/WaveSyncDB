@@ -37,6 +37,36 @@
   now also *listens* on TCP, IPv4 and IPv6 (before, it built the TCP
   transport but never listened, so TCP could only dial out). An IPv6 or TCP
   listen failure is logged and never fails startup.
+- **Multi-homing: reservations on several relays at once (M2).** New
+  `WaveSyncDbBuilder::with_max_active_relays(n)`. With fallbacks configured
+  the default is now 2: the node dials the primary and the first fallback
+  together, listens on a circuit, announces presence and registers its push
+  token on each, and accepts peer introductions (`PeerJoined`, `PeerList`)
+  from either. Members whose primaries differ now meet, and when the
+  primary drops a secondary that already holds a reservation is promoted at
+  once (`Snapshot::relay_failovers` counts it). The mailbox and write
+  notifications still use the primary only. `NetworkStatus::relays` (new,
+  `RelayInfo`) lists every relay with its state; `relay_status` stays the
+  primary's. `with_max_active_relays(1)` restores the single-relay
+  behaviour. No wire change; old relays need nothing (each relay just sees
+  one more reservation per multi-homed peer).
+- **Connection hints for invites (M2).** New `PeerHints` (`wavesyncdb::hints`):
+  a compact base64url string with a peer's id, its best direct addresses
+  (and browser-listener address) and its relays.
+  `WaveSyncDb::connection_hints()` produces one for this node; apps put it
+  in their invite. `WaveSyncDbBuilder::with_peer_hints(..)` pre-dials such a
+  peer at startup, and `WaveSyncDb::add_peer_hints(&hints)` does so at
+  runtime, so a new device reaches the inviter with the relay down and no
+  LAN. Hints are untrusted addresses: connections are Noise-authenticated
+  and nothing syncs before the group HMAC check; decoding is size-capped.
+  The browser client gained `WebSyncClient::dial_peer_hints(&str)` (dials
+  the WebRTC-direct addresses). New `NetworkStatus::listen_addrs` and
+  `EngineCommand::DialPeerHints`.
+- **Opt-in AutoNAT v2 server (M2).** `with_autonat_server(true)` lets other
+  peers test their reachability against this one, so NAT detection no
+  longer depends on the relay. Off by default (it costs a dial per probe;
+  meant for desktops and servers). `Snapshot::autonat_probes_served` counts
+  answered probes.
 
 ### Fixed
 
@@ -46,6 +76,12 @@
   libp2p's limit of 10 identify streams per connection and could drop the
   initial identify exchange. The engine now handles the listen-address
   burst (normally about 1 ms, at most 250 ms) before dialing sync peers.
+- **Relay failover never reached a single fallback.** The reconnect loop
+  rotated to the next relay every 4 ticks but, once backed off, dialed only
+  every 8th tick, so with exactly one fallback every dial went to the dead
+  primary. Rotation now happens together with a dial: consecutive dials
+  walk the relay list (primary, fallback, primary, …), with the backoff
+  growing after each full pass (5, 10, 20, then 40 s).
 
 - e2e (`tests-e2e/tests/relay_outage.rs`): relay single-point-of-failure
   scenarios: relay killed after sync (open, cone and symmetric NAT), relay

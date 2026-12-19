@@ -557,6 +557,39 @@ impl WaveSyncDb {
             .clone()
     }
 
+    /// How to reach this node directly, as shareable
+    /// [`PeerHints`](crate::hints::PeerHints) (put them in an invite).
+    ///
+    /// Built from the current [`NetworkStatus`](crate::network_status::NetworkStatus):
+    /// up to 6 direct addresses ranked global → LAN → loopback, up to 2
+    /// browser (WebRTC-direct) listener addresses, and the relays this node
+    /// holds a reservation on (else the configured ones). Call it after the
+    /// engine has started listening (e.g. after `EngineStarted`); before
+    /// that the address list may be empty.
+    pub fn connection_hints(&self) -> crate::hints::PeerHints {
+        let st = self.network_status();
+        connection_hints_from_status(&st)
+    }
+
+    /// Dial a peer from [`PeerHints`](crate::hints::PeerHints) now (the
+    /// runtime twin of [`WaveSyncDbBuilder::with_peer_hints`], e.g. after
+    /// scanning an invite while the app is running). Same trust model:
+    /// addresses only, nothing syncs before the group HMAC check.
+    pub async fn add_peer_hints(&self, hints: &crate::hints::PeerHints) -> Result<(), DbErr> {
+        let Some(pid) = hints.parsed_peer_id() else {
+            return Err(DbErr::Custom("peer hints carry an invalid peer id".into()));
+        };
+        self.inner
+            .node
+            .cmd_tx
+            .send(EngineCommand::DialPeerHints(vec![(
+                pid,
+                hints.dial_addrs(),
+            )]))
+            .await
+            .map_err(|_| DbErr::Custom("sync engine is not running".into()))
+    }
+
     /// Subscribe to network events (peer connect/disconnect, relay changes, etc.).
     pub fn network_event_rx(&self) -> broadcast::Receiver<crate::network_status::NetworkEvent> {
         self.inner.node.network_event_tx.subscribe()
@@ -2007,6 +2040,13 @@ pub struct WaveSyncDbBuilder {
     circuit_max_duration: std::time::Duration,
     tcp_enabled: bool,
     browser_listener_port: Option<u16>,
+    /// Relays held at once; `None` = 2 when ≥2 relays are configured, else
+    /// 1. See `with_max_active_relays`.
+    max_active_relays: Option<usize>,
+    /// Encoded connection hints to pre-dial; see `with_peer_hints`.
+    peer_hints: Vec<String>,
+    /// AutoNAT v2 server role; see `with_autonat_server`.
+    autonat_server: bool,
     change_channel_capacity: usize,
     tombstone_retention: Option<Option<std::time::Duration>>,
     ios_unspecified_quic_bind: bool,
@@ -2063,6 +2103,9 @@ impl WaveSyncDbBuilder {
             circuit_max_duration: defaults.circuit_max_duration,
             tcp_enabled: defaults.tcp_enabled,
             browser_listener_port: defaults.browser_listener_port,
+            max_active_relays: None,
+            peer_hints: Vec::new(),
+            autonat_server: defaults.autonat_server,
             change_channel_capacity: 1024,
             tombstone_retention: None,
             ios_unspecified_quic_bind: defaults.ios_unspecified_quic_bind,
@@ -2111,6 +2154,57 @@ impl WaveSyncDbBuilder {
     {
         self.relay_fallbacks
             .extend(addrs.into_iter().map(|s| s.as_ref().to_string()));
+        self
+    }
+
+    /// Hold circuit reservations on up to `n` configured relays at the same
+    /// time (multi-homing), instead of one relay with the others as
+    /// failover only.
+    ///
+    /// The primary ([`Self::with_relay_server`]) plus the first `n - 1`
+    /// fallbacks are dialed together. The node announces its presence,
+    /// registers its push token and listens on a circuit through each one,
+    /// and accepts peer introductions from any of them, so members whose
+    /// primaries differ still meet, and losing the primary fails over at
+    /// once to a relay that already holds a reservation. The mailbox and
+    /// write notifications use the primary only (a sleeping member is still
+    /// woken: it registered its push token on every relay it holds).
+    ///
+    /// Default: 2 when at least one fallback is configured, otherwise 1.
+    /// `1` restores the single-relay behaviour. `0` is treated as 1.
+    pub fn with_max_active_relays(mut self, n: usize) -> Self {
+        self.max_active_relays = Some(n.max(1));
+        self
+    }
+
+    /// Pre-dial a peer from [`PeerHints`](crate::hints::PeerHints) (for
+    /// example the inviter's, carried in an invite) at startup, before and
+    /// independently of any relay or LAN discovery. Accepts the compact
+    /// string form or a `PeerHints` (anything that displays as the string
+    /// form). Can be called several times.
+    ///
+    /// Hints are untrusted addresses: the connection is authenticated by
+    /// Noise and nothing syncs until the peer passes the group HMAC check.
+    /// The hinted peer is also kept in the reconnect sweep, so a hint for a
+    /// peer that is not up yet keeps being retried (with backoff). Circuit
+    /// addresses through the hinted relays are dialed only through relays
+    /// this node is itself connected to; hinted relays are never adopted as
+    /// relays. Invalid hints are skipped with a warning.
+    pub fn with_peer_hints(mut self, hints: impl std::fmt::Display) -> Self {
+        self.peer_hints.push(hints.to_string());
+        self
+    }
+
+    /// Run an AutoNAT v2 server: other peers can ask this one to dial them
+    /// back and learn whether their addresses are publicly reachable,
+    /// without depending on a relay for NAT detection. Off by default.
+    ///
+    /// Answering costs an outbound dial per probe, so enable it on desktops
+    /// and servers with a reachable address, not on phones. libp2p's server
+    /// bounds probes (one dial-back per request, rate-limited amplification
+    /// protection).
+    pub fn with_autonat_server(mut self, enabled: bool) -> Self {
+        self.autonat_server = enabled;
         self
     }
 
@@ -2719,6 +2813,13 @@ impl WaveSyncDbBuilder {
             crate::push::request_android_token_file();
         }
 
+        let max_active_relays = self.max_active_relays.unwrap_or(
+            if relay_server.is_some() && !relay_fallbacks.is_empty() {
+                2
+            } else {
+                1
+            },
+        );
         let engine_config = crate::engine::EngineConfig {
             database_url: self.database_url.clone(),
             sync_interval: self.sync_interval,
@@ -2744,6 +2845,22 @@ impl WaveSyncDbBuilder {
             mailbox_append_after: self.mailbox_append_after,
             remote_apply_queue_capacity: self.remote_apply_queue_capacity,
             browser_listener_port: self.browser_listener_port,
+            max_active_relays,
+            hinted_peers: self
+                .peer_hints
+                .iter()
+                .filter_map(|s| match crate::hints::PeerHints::decode(s) {
+                    Ok(h) => {
+                        let pid = h.parsed_peer_id()?;
+                        Some((pid, h.dial_addrs()))
+                    }
+                    Err(e) => {
+                        tracing::warn!("Skipping invalid peer hints: {e}");
+                        None
+                    }
+                })
+                .collect(),
+            autonat_server: self.autonat_server,
         };
 
         // Diagnostics counters are owned jointly by the engine task (writer)
@@ -3195,5 +3312,100 @@ mod tests {
         timeout(Duration::from_secs(1), notify.notified())
             .await
             .expect("late waiter must consume the stored permit");
+    }
+}
+
+/// Rank and cap a status snapshot's addresses into [`crate::hints::PeerHints`].
+fn connection_hints_from_status(
+    st: &crate::network_status::NetworkStatus,
+) -> crate::hints::PeerHints {
+    use crate::peer_addrs::{AddrScope, addr_scope};
+    const MAX_DIRECT: usize = 6;
+    const MAX_BROWSER: usize = 2;
+    const MAX_RELAYS: usize = 3;
+    let mut h = crate::hints::PeerHints::new(st.local_peer_id.0.clone());
+    let mut direct: Vec<(u8, libp2p::Multiaddr)> = st
+        .listen_addrs
+        .iter()
+        .filter_map(|s| s.parse::<libp2p::Multiaddr>().ok())
+        .filter(|a| !crate::browser_listener::is_webrtc_direct(a))
+        .filter_map(|a| {
+            let rank = match addr_scope(&a)? {
+                AddrScope::Global => 0,
+                AddrScope::Lan => 1,
+                AddrScope::Loopback => 2,
+            };
+            Some((rank, a))
+        })
+        .collect();
+    direct.sort_by_key(|(r, _)| *r);
+    h.addrs = direct
+        .into_iter()
+        .take(MAX_DIRECT)
+        .map(|(_, a)| a.to_string())
+        .collect();
+    h.addrs
+        .extend(st.browser_listen_addrs.iter().take(MAX_BROWSER).cloned());
+    let listening: Vec<String> = st
+        .relays
+        .iter()
+        .filter(|r| r.status == crate::network_status::RelayStatus::Listening)
+        .map(|r| r.address.clone())
+        .collect();
+    h.relays = if listening.is_empty() {
+        st.relays.iter().map(|r| r.address.clone()).collect()
+    } else {
+        listening
+    };
+    h.relays.truncate(MAX_RELAYS);
+    h
+}
+
+#[cfg(test)]
+mod connection_hints_tests {
+    use super::*;
+    use crate::network_status::{NetworkStatus, RelayInfo, RelayStatus};
+
+    #[test]
+    fn ranks_and_caps() {
+        let pid = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let mut st = NetworkStatus {
+            local_peer_id: crate::network_status::PeerId(pid.to_string()),
+            listen_addrs: vec![
+                format!("/ip4/127.0.0.1/udp/1/quic-v1/p2p/{pid}"),
+                format!("/ip4/192.168.1.2/udp/1/quic-v1/p2p/{pid}"),
+                format!("/ip4/8.8.4.7/udp/1/quic-v1/p2p/{pid}"),
+            ],
+            ..NetworkStatus::default()
+        };
+        let r1 = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let r2 = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        st.relays = vec![
+            RelayInfo {
+                address: format!("/ip4/198.51.100.1/udp/1/quic-v1/p2p/{r1}"),
+                status: RelayStatus::Connecting,
+                primary: true,
+            },
+            RelayInfo {
+                address: format!("/ip4/198.51.100.2/udp/1/quic-v1/p2p/{r2}"),
+                status: RelayStatus::Listening,
+                primary: false,
+            },
+        ];
+        let h = connection_hints_from_status(&st);
+        assert!(h.addrs[0].contains("8.8.4.7"));
+        assert!(h.addrs[1].contains("192.168.1.2"));
+        assert!(h.addrs[2].contains("127.0.0.1"));
+        assert_eq!(h.relays.len(), 1, "only the relay we hold a reservation on");
+        assert!(h.relays[0].contains("198.51.100.2"));
+        let back: crate::hints::PeerHints = h.to_string().parse().unwrap();
+        assert_eq!(back, h);
+        assert_eq!(back.dial_addrs().len(), 4);
     }
 }

@@ -16,6 +16,7 @@ pub(crate) mod behaviour;
 pub(crate) mod command_handler;
 pub(crate) mod identity_handler;
 pub(crate) mod mailbox_manager;
+pub(crate) mod multi_relay;
 pub(crate) mod peer_manager;
 pub(crate) mod reconcile;
 pub(crate) mod relay_manager;
@@ -201,6 +202,10 @@ pub enum EngineCommand {
     /// fires for ready groups) — without it a joined group only ever syncs via
     /// the periodic tick, making it slow and one-directional/asymmetric.
     GroupRegistryReady { effective_topic: String },
+    /// Dial peers from connection hints at runtime (see
+    /// [`crate::hints::PeerHints`]): `(peer id, dial addresses)` pairs.
+    /// Same handling as hints given to the builder.
+    DialPeerHints(Vec<(libp2p::PeerId, Vec<Multiaddr>)>),
 }
 
 /// Configuration for the sync engine.
@@ -317,6 +322,19 @@ pub struct EngineConfig {
     /// listener. Needs the `browser-listener` cargo feature; set via
     /// `WaveSyncDbBuilder::with_browser_listener`.
     pub browser_listener_port: Option<u16>,
+    /// How many configured relays (primary + fallbacks) to hold
+    /// reservations on at the same time. `1` = the single-relay behaviour
+    /// (fallbacks only on failure). Set via
+    /// `WaveSyncDbBuilder::with_max_active_relays`; the builder defaults it
+    /// to 2 when at least two relays are configured. See `multi_relay`.
+    pub max_active_relays: usize,
+    /// Peers to pre-dial at startup from connection hints (invites). Dialed
+    /// like bootstrap peers and kept in the reconnect sweep; a hinted peer
+    /// still has to pass the group HMAC check before anything syncs.
+    pub hinted_peers: Vec<(libp2p::PeerId, Vec<Multiaddr>)>,
+    /// Run an AutoNAT v2 *server* so other peers can test their
+    /// reachability against this one without a relay. Off by default.
+    pub autonat_server: bool,
 }
 
 /// Default for [`EngineConfig::remote_apply_queue_capacity`].
@@ -349,6 +367,9 @@ impl Default for EngineConfig {
             mailbox_append_after: None,
             remote_apply_queue_capacity: REMOTE_APPLY_QUEUE_CAPACITY,
             browser_listener_port: None,
+            max_active_relays: 1,
+            hinted_peers: Vec::new(),
+            autonat_server: false,
         }
     }
 }
@@ -1011,13 +1032,22 @@ async fn run_engine(
     };
 
     let browser_cert = browser_listener_certificate(&db, &config).await;
-    let swarm = build_swarm(
+    let mut swarm = build_swarm(
         keypair.clone(),
         mdns_config,
         config.keep_alive_interval,
         config.tcp_enabled,
         browser_cert,
     )?;
+    // Opt-in AutoNAT v2 server role. Installed before the swarm listens or
+    // dials (no connection exists yet, so no handler predates it); with the
+    // option off the toggle stays empty and the swarm behaves as before.
+    if config.autonat_server {
+        swarm.behaviour_mut().autonat_server = libp2p::swarm::behaviour::toggle::Toggle::from(
+            Some(autonat::v2::server::Behaviour::default()),
+        );
+        tracing::info!("AutoNAT v2 server enabled: answering reachability probes from peers");
+    }
 
     let local_peer_id = keypair.public().to_peer_id();
     tracing::info!("Local libp2p PeerId (persistent): {local_peer_id}");
@@ -1074,10 +1104,17 @@ async fn run_engine(
     // Collect infrastructure peer IDs (relay + rendezvous) so they are excluded
     // from self.peers, peer counts, and sync fan-out.
     let mut infrastructure_peers = std::collections::HashSet::new();
-    if let Some(ref addr) = config.relay_server
-        && let Some(libp2p::multiaddr::Protocol::P2p(pid)) = addr.iter().last()
+    // Every configured relay, fallbacks included: with multi-homing a
+    // fallback is connected alongside the primary and must never be
+    // mistaken for a sync peer.
+    for addr in config
+        .relay_server
+        .iter()
+        .chain(config.relay_fallbacks.iter())
     {
-        infrastructure_peers.insert(pid);
+        if let Some(libp2p::multiaddr::Protocol::P2p(pid)) = addr.iter().last() {
+            infrastructure_peers.insert(pid);
+        }
     }
     if let Some(ref addr) = config.rendezvous_server
         && let Some(libp2p::multiaddr::Protocol::P2p(pid)) = addr.iter().last()
@@ -1155,6 +1192,7 @@ async fn run_engine(
         dialing_peers: std::collections::HashSet::new(),
         wanted_peers: HashMap::new(),
         deferred_circuit_predials: Vec::new(),
+        extra_relays: Vec::new(),
         learned_listen_addrs: HashMap::new(),
         member_peers: std::collections::HashSet::new(),
         saved_listen_ports: HashMap::new(),
@@ -1496,6 +1534,9 @@ struct EngineRunner {
     /// the dial backoff that suppressed the PeerList introduction dial
     /// arriving milliseconds later (N14).
     pub(crate) deferred_circuit_predials: Vec<libp2p::Multiaddr>,
+    /// Secondary relays held alongside the primary (multi-homing). Empty
+    /// unless `max_active_relays > 1`. See `multi_relay`.
+    pub(crate) extra_relays: Vec<multi_relay::ExtraRelay>,
     /// Listen addresses a peer reported over identify, held in memory until
     /// that peer proves group membership (a verified sync request or push)
     /// and only then written to the address cache. Identify is
@@ -2021,6 +2062,8 @@ impl EngineRunner {
                 .filter(|a| crate::browser_listener::is_webrtc_direct(a))
                 .map(|a| format!("{a}/p2p/{}", self.local_peer_id))
                 .collect(),
+            relays: self.relay_infos(),
+            listen_addrs: self.direct_listen_addrs(),
         };
 
         *self.network_status.write().unwrap() = status;
@@ -2184,6 +2227,8 @@ impl EngineRunner {
             // reconnect paths (after a disconnect) can re-arm.
             self.relay_dial_pending = false;
             self.handle_relay_peer_connected(peer_id, relay_addr.clone());
+        } else if let Some(i) = self.extra_relay_index(&peer_id) {
+            self.on_extra_relay_connected(i);
         }
 
         // If this is a rendezvous server, discover peers
@@ -2302,24 +2347,7 @@ impl EngineRunner {
         // would be canceled locally (we hold no connection to it) and only
         // inflate that peer's dial backoff. The sweep still has them in
         // `wanted_peers` for when their relay is the connected one.
-        for addr in std::mem::take(&mut self.deferred_circuit_predials) {
-            if crate::peer_addrs::circuit_relay_peer(&addr) != Some(peer_id) {
-                continue;
-            }
-            match self.swarm.dial(addr.clone()) {
-                Ok(()) => {
-                    self.diagnostics
-                        .cached_addr_dials
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.diagnostics
-                        .peer_dial_attempts
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(e) => {
-                    tracing::debug!("deferred cached circuit pre-dial of {addr} failed: {e}")
-                }
-            }
-        }
+        self.release_deferred_circuit_predials(peer_id);
 
         // Manually add circuit address as external
         let my_circuit_addr = relay_addr
@@ -2530,6 +2558,11 @@ impl EngineRunner {
         self.pending_demotions.remove(&peer_id);
         self.peer_health.prune(&peer_id);
 
+        // A secondary relay's last connection closed.
+        if let Some(i) = self.extra_relay_index(&peer_id) {
+            self.on_extra_relay_disconnected(i);
+        }
+
         // Handle relay server disconnect
         if let RelayState::Connected { relay_peer_id, .. } | RelayState::Listening { relay_peer_id } =
             &self.relay_state
@@ -2606,6 +2639,12 @@ impl EngineRunner {
             );
         }
         self.update_network_status();
+
+        // Multi-homing: a secondary that already holds a reservation takes
+        // over at once; the old primary is redialed as a secondary.
+        if self.promote_extra_relay() {
+            return;
+        }
 
         // Attempt immediate reconnection (idempotent — won't pile dials on
         // top of one another).
@@ -2785,6 +2824,8 @@ impl EngineRunner {
             ));
             self.update_network_status();
             self.try_dial_relay();
+            // Multi-homing: dial the secondary relays right away too.
+            self.maintain_extra_relays();
         }
 
         // If a rendezvous server is configured, dial it (unless already dialing as relay)
@@ -2860,6 +2901,11 @@ impl EngineRunner {
                 tracing::warn!("Failed to dial bootstrap peer {addr}: {e}");
             }
         }
+
+        // Connection hints (e.g. from an invite): dialed like bootstrap
+        // peers, and kept in the reconnect sweep.
+        let hinted = std::mem::take(&mut self.config.hinted_peers);
+        self.dial_peer_hints(hinted);
 
         // Cold-start: dial the addresses we successfully connected to last
         // run (#29). These dials race in parallel with mDNS / rendezvous
@@ -2972,6 +3018,7 @@ impl EngineRunner {
                 },
                 _ = relay_reconnect.tick(), if has_relay => {
                     self.maybe_reconnect_relay();
+                    self.maintain_extra_relays();
                     // Same tick handles DCUtR retries. Both are
                     // infrastructure-paths book-keeping; aligning them on
                     // one 5s timer keeps the wakeup count low (saves a
@@ -3669,6 +3716,9 @@ impl EngineRunner {
                     }
                 } else {
                     self.persist_listen_port(&address);
+                    // Keep `NetworkStatus::listen_addrs` (and so the
+                    // connection hints) current.
+                    self.update_network_status();
                     // Non-circuit address (new network interface) — reconnect relay if
                     // needed. `try_dial_relay` is idempotent, so the typical Android
                     // pattern of 3 QUIC bind events firing back-to-back during
@@ -3784,6 +3834,21 @@ impl EngineRunner {
             }
             SwarmEvent::Behaviour(WaveSyncBehaviourEvent::AuthResult(event)) => {
                 self.handle_auth_result(event);
+            }
+            SwarmEvent::Behaviour(WaveSyncBehaviourEvent::AutonatServer(event)) => {
+                self.diagnostics
+                    .autonat_probes_served
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    "AutoNAT server: probed {} for {} ({})",
+                    event.tested_addr,
+                    event.client,
+                    if event.result.is_ok() {
+                        "reachable"
+                    } else {
+                        "unreachable"
+                    }
+                );
             }
             SwarmEvent::Behaviour(WaveSyncBehaviourEvent::Upnp(event)) => {
                 // libp2p auto-adds mapped addresses to the swarm's external
@@ -3983,7 +4048,16 @@ impl EngineRunner {
                 }
                 self.handle_connection_closed(peer_id, num_established);
             }
-            SwarmEvent::ListenerClosed { reason, .. } => {
+            SwarmEvent::ListenerClosed {
+                listener_id,
+                reason,
+                ..
+            } => {
+                // A secondary relay's circuit listener: its own handling only;
+                // the primary's reservation is unaffected.
+                if self.on_extra_relay_listener_closed(listener_id) {
+                    return;
+                }
                 if let Err(ref e) = reason {
                     let err_str = format!("{e:?}");
                     if err_str.contains("NoAddressesInReservation") {
@@ -4036,6 +4110,11 @@ impl EngineRunner {
                     && pid == relay_pid
                 {
                     self.relay_dial_pending = false;
+                }
+                if let Some(pid) = peer_id
+                    && let Some(i) = self.extra_relay_index(&pid)
+                {
+                    self.on_extra_relay_dial_failed(i);
                 }
                 // Count peer dial failures, excluding infrastructure peers so
                 // the metric reflects sync-peer reachability — failed relay
@@ -4200,14 +4279,11 @@ impl EngineRunner {
             } => {
                 match &request {
                     push_protocol::PushRequest::PeerJoined { topic, peer_addrs } => {
-                        // Only honour PeerJoined from our relay. Any other
+                        // Only honour PeerJoined from our relays. Any other
                         // sender is unexpected — ignore with an error response.
-                        let from_relay = matches!(
-                            self.relay_state,
-                            RelayState::Connected { relay_peer_id, .. }
-                                | RelayState::Listening { relay_peer_id }
-                                if relay_peer_id == peer
-                        );
+                        // Multi-homing: any relay we currently hold (primary
+                        // or secondary) may introduce peers.
+                        let from_relay = self.connected_relay_peers().contains(&peer);
                         if !from_relay {
                             tracing::warn!("Ignoring PeerJoined from non-relay peer {peer}");
                             let _ = self.swarm.behaviour_mut().push.send_response(
@@ -4298,7 +4374,9 @@ impl EngineRunner {
             // requester chose. The protocol is registered as Full, so any
             // connected peer can send a challenge; dropping `channel` closes
             // the stream without answering (#118).
-            if !is_configured_relay(self.config.relay_server.as_ref(), peer) {
+            // Any configured relay (primary or fallback): with multi-homing a
+            // managed secondary relay authenticates us too.
+            if !self.is_any_configured_relay(peer) {
                 tracing::warn!("Ignoring auth challenge from non-relay peer {peer}");
                 return;
             }
@@ -4348,10 +4426,13 @@ impl EngineRunner {
             // A verdict only counts from the configured relay. Any other peer
             // could otherwise forge a rejection and make us emit EngineFailed
             // (#118). Drop the channel without acking.
-            if !is_configured_relay(self.config.relay_server.as_ref(), peer) {
+            if !self.is_any_configured_relay(peer) {
                 tracing::warn!("Ignoring auth result from non-relay peer {peer}");
                 return;
             }
+            // A secondary relay's verdict is logged only: it must not fail the
+            // engine while the primary is fine.
+            let from_primary = is_configured_relay(self.config.relay_server.as_ref(), peer);
 
             // Ack immediately
             let _ = self
@@ -4362,12 +4443,18 @@ impl EngineRunner {
 
             if request.accepted {
                 tracing::info!("Relay {peer} accepted auth — managed relay active");
+                if !from_primary {
+                    return;
+                }
                 self.emit_network_event(crate::network_status::NetworkEvent::RelayStatusChanged(
                     crate::network_status::RelayStatus::Connected,
                 ));
             } else {
                 let reason = request.reason.as_deref().unwrap_or("invalid API key");
                 tracing::warn!("Relay {peer} rejected auth: {reason}");
+                if !from_primary {
+                    return;
+                }
                 self.emit_network_event(crate::network_status::NetworkEvent::EngineFailed {
                     reason: format!("Relay auth rejected: {reason}"),
                 });

@@ -134,6 +134,32 @@ pub struct NetworkStatus {
     /// so they can connect without a relay.
     #[serde(default)]
     pub browser_listen_addrs: Vec<String>,
+    /// Every relay the engine is using or trying to use: the primary first
+    /// (its state is also [`Self::relay_status`]), then the secondary relays
+    /// it holds reservations on with `with_max_active_relays` (multi-homing).
+    /// Empty when no relay is configured.
+    #[serde(default)]
+    pub relays: Vec<RelayInfo>,
+    /// This node's direct (non-circuit) addresses: the concrete addresses it
+    /// listens on plus any confirmed external ones (UPnP, AutoNAT), each
+    /// ending in `/p2p/<local peer id>`. Not ranked; see
+    /// [`WaveSyncDb::connection_hints`](crate::WaveSyncDb::connection_hints)
+    /// for a ranked, shareable form.
+    #[serde(default)]
+    pub listen_addrs: Vec<String>,
+}
+
+/// State of one configured relay (see [`NetworkStatus::relays`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayInfo {
+    /// The relay's multiaddr as configured (with its `/p2p/` id).
+    pub address: String,
+    /// Connection state. A secondary that is not connected reports
+    /// `Connecting` (it is redialed with backoff).
+    pub status: RelayStatus,
+    /// `true` for the primary relay: the one used for the mailbox and for
+    /// write notifications (push wakes).
+    pub primary: bool,
 }
 
 impl NetworkStatus {
@@ -180,6 +206,8 @@ impl Default for NetworkStatus {
             local_db_version: 0,
             registry_ready: false,
             browser_listen_addrs: Vec::new(),
+            relays: Vec::new(),
+            listen_addrs: Vec::new(),
         }
     }
 }
@@ -366,6 +394,8 @@ mod tests {
             local_db_version: 100,
             registry_ready: true,
             browser_listen_addrs: Vec::new(),
+            relays: Vec::new(),
+            listen_addrs: Vec::new(),
         };
         let json = serde_json::to_string(&status).unwrap();
         let back: NetworkStatus = serde_json::from_str(&json).unwrap();

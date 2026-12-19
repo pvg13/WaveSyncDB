@@ -81,12 +81,20 @@ impl EngineRunner {
                 // in-flight registrations carrying the old token.
                 self.push_registered_topics.clear();
                 self.push_pending_registrations.clear();
+                for e in &mut self.extra_relays {
+                    e.push_registered.clear();
+                }
+                self.register_push_tokens_on_extra_relays();
                 // If relay is already connected, register immediately
                 if let RelayState::Connected { relay_peer_id, .. }
                 | RelayState::Listening { relay_peer_id } = self.relay_state
                 {
                     self.maybe_register_push_token(relay_peer_id);
                 }
+                false
+            }
+            EngineCommand::DialPeerHints(peers) => {
+                self.dial_peer_hints(peers);
                 false
             }
             EngineCommand::SetPeerIdentity(app_id) => {
@@ -234,6 +242,9 @@ impl EngineRunner {
             // "unregistered table" — permanent data loss (#104). The drain
             // fires from the GroupRegistryReady handler instead.
         }
+        // Secondary relays (multi-homing): same presence + push registration.
+        self.announce_presence_on_extra_relays();
+        self.register_push_tokens_on_extra_relays();
 
         self.update_network_status();
     }
@@ -259,6 +270,13 @@ impl EngineRunner {
                     .any(|g| g.topic_name == group.topic_name)
             {
                 self.unregister_push_token_for_topic(relay_peer_id, &group.topic_name);
+            }
+            if !self
+                .groups
+                .values()
+                .any(|g| g.topic_name == group.topic_name)
+            {
+                self.unregister_push_token_on_extra_relays(&group.topic_name);
             }
             self.update_network_status();
         } else {
@@ -322,6 +340,16 @@ impl EngineRunner {
                     "Network transition: disconnecting relay {relay_peer_id} for clean reconnection"
                 );
                 let _ = self.swarm.disconnect_peer_id(relay_peer_id);
+            }
+            // Same for the secondary relays; the maintenance tick redials them.
+            let extras: Vec<libp2p::PeerId> = self
+                .extra_relays
+                .iter()
+                .filter(|e| e.state != super::multi_relay::ExtraRelayState::Disconnected)
+                .map(|e| e.peer_id)
+                .collect();
+            for pid in extras {
+                let _ = self.swarm.disconnect_peer_id(pid);
             }
 
             // Force-disconnect all non-infrastructure peers (dead sockets).

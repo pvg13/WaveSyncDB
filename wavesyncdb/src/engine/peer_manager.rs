@@ -251,6 +251,66 @@ impl EngineRunner {
         }
     }
 
+    /// Dial peers named by connection hints (see [`crate::hints::PeerHints`]).
+    ///
+    /// Hints are untrusted: dialing only opens a Noise-authenticated
+    /// connection, and the peer syncs nothing until it passes the group HMAC
+    /// check like any other. Every hinted address goes into `wanted_peers`,
+    /// so the reconnect sweep retries the peer with the usual per-peer
+    /// backoff (and dials hinted circuits through any relay we hold); the
+    /// direct addresses are also dialed right away.
+    pub(super) fn dial_peer_hints(&mut self, peers: Vec<(libp2p::PeerId, Vec<libp2p::Multiaddr>)>) {
+        const MAX_HINTED_ADDRS: usize = 12;
+        let tcp_enabled = self.config.tcp_enabled;
+        for (pid, addrs) in peers {
+            if pid == self.local_peer_id || self.infrastructure_peers.contains(&pid) {
+                continue;
+            }
+            let addrs: Vec<libp2p::Multiaddr> = addrs
+                .into_iter()
+                .filter(|a| super::uses_native_transport(a, tcp_enabled))
+                .take(MAX_HINTED_ADDRS)
+                .collect();
+            if addrs.is_empty() {
+                continue;
+            }
+            let wanted = self.wanted_peers.entry(pid).or_default();
+            for a in &addrs {
+                if !wanted.contains(a) {
+                    wanted.push(a.clone());
+                }
+            }
+            wanted.truncate(MAX_HINTED_ADDRS * 2);
+            self.clear_dial_backoff(&pid);
+            let direct: Vec<libp2p::Multiaddr> = addrs
+                .into_iter()
+                .filter(|a| !crate::peer_addrs::is_circuit_addr(a))
+                .collect();
+            if direct.is_empty()
+                || self.swarm.is_connected(&pid)
+                || self.dialing_peers.contains(&pid)
+            {
+                continue;
+            }
+            tracing::info!(
+                "Dialing hinted peer {pid} with {} address(es): {direct:?}",
+                direct.len()
+            );
+            let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(pid)
+                .addresses(direct)
+                .build();
+            match self.swarm.dial(opts) {
+                Ok(()) => {
+                    self.diagnostics
+                        .peer_dial_attempts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.dialing_peers.insert(pid);
+                }
+                Err(e) => tracing::debug!("Hinted dial of {pid} failed to start: {e}"),
+            }
+        }
+    }
+
     /// Pre-dial peers from the local address cache (#29). Called once at
     /// engine startup, after `listen_on` and bootstrap-peer dials, before
     /// the main event loop begins.

@@ -52,6 +52,14 @@ impl DcutrRetryState {
 impl EngineRunner {
     pub(super) fn handle_relay_client(&mut self, event: relay::client::Event) {
         match event {
+            relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
+                if !is_primary_relay(self.config.relay_server.as_ref(), relay_peer_id)
+                    && self.extra_relay_index(&relay_peer_id).is_some() =>
+            {
+                if let Some(i) = self.extra_relay_index(&relay_peer_id) {
+                    self.on_extra_relay_reservation_accepted(i);
+                }
+            }
             relay::client::Event::ReservationReqAccepted { relay_peer_id, .. } => {
                 tracing::info!("Relay reservation accepted by {relay_peer_id}");
                 self.relay_state = RelayState::Listening { relay_peer_id };
@@ -463,24 +471,22 @@ impl EngineRunner {
 
         match action {
             Action::Connecting(count) => {
-                // Exponential backoff via tick-skipping: dial every 2^min(count,3) ticks.
-                // With 5s base interval: 5s, 10s, 20s, 40s, 40s, 40s...
-                let skip = 1u32 << count.min(3); // 1, 2, 4, 8, 8, 8...
-                if count % skip == 0 {
+                // Promote a live secondary relay before dialing anything: it
+                // already holds a reservation, so failover is immediate.
+                if self.promote_extra_relay() {
+                    return;
+                }
+                let n_relays = 1 + self.config.relay_fallbacks.len();
+                let step = relay_reconnect_step(count, n_relays, self.relay_dial_pending);
+                if step.rotate {
+                    self.rotate_to_next_relay();
+                }
+                if step.dial {
                     tracing::info!("Attempting relay reconnection (attempt {})", count + 1);
                     self.try_dial_relay();
                 }
-                // Rotate to the next fallback relay after every 4 failed
-                // attempts at the current one (~40s of stale backoff with
-                // base 5s tick). The primary stays at index 0 in the
-                // rotation; on wrap-around we come back to it, which is
-                // what we want if the primary recovered.
-                let next_count = count + 1;
-                if next_count.is_multiple_of(4) && !self.config.relay_fallbacks.is_empty() {
-                    self.rotate_to_next_relay();
-                }
                 self.relay_state = RelayState::Connecting {
-                    retry_count: next_count,
+                    retry_count: count + 1,
                 };
             }
             Action::Stuck {
@@ -839,11 +845,8 @@ impl EngineRunner {
         // backoff, which then DELAYS the real recovery once the relay
         // returns. Keep only circuits through the connected relay, and
         // dial direct addresses first (libp2p tries them in order).
-        let connected_relay = match self.relay_state {
-            RelayState::Connected { relay_peer_id, .. }
-            | RelayState::Listening { relay_peer_id } => Some(relay_peer_id),
-            _ => None,
-        };
+        // Multi-homing: a circuit through ANY relay we hold is dialable.
+        let connected_relays = self.connected_relay_peers();
         let tcp_enabled = self.config.tcp_enabled;
 
         for (pid, addrs) in candidates {
@@ -851,8 +854,8 @@ impl EngineRunner {
             addrs.retain(|a| {
                 super::uses_native_transport(a, tcp_enabled)
                     && (!crate::peer_addrs::is_circuit_addr(a)
-                        || (connected_relay.is_some()
-                            && crate::peer_addrs::circuit_relay_peer(a) == connected_relay))
+                        || crate::peer_addrs::circuit_relay_peer(a)
+                            .is_some_and(|r| connected_relays.contains(&r)))
             });
             // Stable sort: direct before circuit, otherwise the stored
             // (ranked or relay-vouched) order is kept.
@@ -884,11 +887,7 @@ impl EngineRunner {
         // relay to re-send PeerList (and re-advertise us via PeerJoined
         // to the others). Runs from `Connected` too, so a node whose
         // reservation never completes still gets introductions.
-        let relay_pid = match self.relay_state {
-            RelayState::Connected { relay_peer_id, .. }
-            | RelayState::Listening { relay_peer_id } => Some(relay_peer_id),
-            _ => None,
-        };
+        let relay_pids = self.connected_relay_peers();
         let any_ready_group = self.groups.values().any(|g| g.registry_is_ready);
         let any_sync_peer_connected = self
             .swarm
@@ -897,13 +896,11 @@ impl EngineRunner {
         let throttle_ok = self
             .last_presence_announce
             .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(20));
-        if let Some(relay_pid) = relay_pid
-            && any_ready_group
-            && !any_sync_peer_connected
-            && throttle_ok
-        {
+        if !relay_pids.is_empty() && any_ready_group && !any_sync_peer_connected && throttle_ok {
             tracing::info!("Reconnect sweep: no connected sync peers — re-announcing presence");
-            self.announce_presence_to_relay(relay_pid);
+            for relay_pid in relay_pids {
+                self.announce_presence_to_relay(relay_pid);
+            }
             self.last_presence_announce = Some(tokio::time::Instant::now());
         }
     }
@@ -971,5 +968,134 @@ impl EngineRunner {
                 self.dialing_peers.insert(peer_id);
             }
         }
+    }
+}
+
+/// `true` iff `peer` is the current primary relay's pinned identity.
+fn is_primary_relay(relay_server: Option<&Multiaddr>, peer: libp2p::PeerId) -> bool {
+    relay_server.and_then(super::multi_relay::relay_addr_peer_id) == Some(peer)
+}
+
+/// What one reconnect tick (5 s) does while the primary relay is
+/// `Connecting`: whether to dial, and whether to rotate to the next
+/// configured relay first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RelayReconnectStep {
+    pub(super) rotate: bool,
+    pub(super) dial: bool,
+}
+
+/// Whether tick `count` (0-based, counted since the primary entered
+/// `Connecting`) is a dial slot. The gap between dials doubles after every
+/// full pass over the `n_relays` configured relays: 1, 2, 4, then 8 ticks
+/// (5 s, 10 s, 20 s, 40 s with the 5 s tick). With one relay that is the
+/// plain 5/10/20/40 s backoff.
+pub(super) fn is_relay_dial_slot(count: u32, n_relays: usize) -> bool {
+    let n = n_relays.max(1) as u32;
+    let mut tick = 0u32;
+    let mut k = 0u32;
+    while tick < count {
+        tick = tick.saturating_add(1u32 << (k / n).min(3));
+        k += 1;
+    }
+    tick == count
+}
+
+/// The reconnect plan for one tick.
+///
+/// Rotation happens *together with* a dial, never on its own: the earlier
+/// schedule rotated every 4 ticks but dialed only every 8th, so with exactly
+/// one fallback every dial landed on the primary and failover never
+/// happened. Now every dial slot after the first moves to the next relay, so
+/// consecutive dials walk the whole list. A slot whose previous dial is
+/// still in flight is skipped entirely (no rotation either), so the
+/// alternation holds even when dials outlive a tick.
+pub(super) fn relay_reconnect_step(
+    count: u32,
+    n_relays: usize,
+    dial_pending: bool,
+) -> RelayReconnectStep {
+    let slot = is_relay_dial_slot(count, n_relays) && !dial_pending;
+    RelayReconnectStep {
+        rotate: slot && count > 0 && n_relays > 1,
+        dial: slot,
+    }
+}
+
+#[cfg(test)]
+mod reconnect_schedule_tests {
+    use super::*;
+
+    /// Simulate `ticks` reconnect ticks against `n` relays (index 0 is the
+    /// primary); returns the relay index of every dial, in order.
+    fn simulate(n: usize, ticks: u32) -> Vec<usize> {
+        let mut current = 0usize;
+        let mut dials = Vec::new();
+        for count in 0..ticks {
+            let step = relay_reconnect_step(count, n, false);
+            if step.rotate {
+                current = (current + 1) % n;
+            }
+            if step.dial {
+                dials.push(current);
+            }
+        }
+        dials
+    }
+
+    /// Regression (M2 Phase 0 finding): with exactly one fallback, every dial
+    /// went to the dead primary. The second dial must go to the fallback, and
+    /// dials must keep alternating.
+    #[test]
+    fn single_fallback_is_dialed() {
+        let dials = simulate(2, 40);
+        assert!(dials.len() >= 4, "too few dials: {dials:?}");
+        assert_eq!(&dials[..4], &[0, 1, 0, 1], "dials: {dials:?}");
+        assert!(dials.windows(2).all(|w| w[0] != w[1]), "dials: {dials:?}");
+    }
+
+    /// The fallback is reached within two ticks (10 s), not "never".
+    #[test]
+    fn fallback_reached_quickly() {
+        let first_fallback_tick = (0..20u32)
+            .scan(0usize, |cur, count| {
+                let step = relay_reconnect_step(count, 2, false);
+                if step.rotate {
+                    *cur = (*cur + 1) % 2;
+                }
+                Some((count, step.dial && *cur == 1))
+            })
+            .find(|(_, hit)| *hit)
+            .map(|(c, _)| c);
+        assert_eq!(first_fallback_tick, Some(1));
+    }
+
+    #[test]
+    fn every_relay_visited_with_three() {
+        let dials = simulate(3, 60);
+        for i in 0..3 {
+            assert!(dials.contains(&i), "relay {i} never dialed: {dials:?}");
+        }
+    }
+
+    /// One relay: the plain 5/10/20/40 s backoff (ticks 0, 1, 3, 7, 15, 23…).
+    #[test]
+    fn single_relay_backoff() {
+        let slots: Vec<u32> = (0..40).filter(|c| is_relay_dial_slot(*c, 1)).collect();
+        assert_eq!(slots, vec![0, 1, 3, 7, 15, 23, 31, 39]);
+        assert!(simulate(1, 40).iter().all(|i| *i == 0));
+    }
+
+    /// A dial still in flight skips the slot without rotating.
+    #[test]
+    fn pending_dial_skips_without_rotation() {
+        let step = relay_reconnect_step(1, 2, true);
+        assert_eq!(
+            step,
+            RelayReconnectStep {
+                rotate: false,
+                dial: false
+            }
+        );
     }
 }

@@ -966,6 +966,30 @@ impl WebSyncClient {
         Ok(())
     }
 
+    /// Dial a native peer from its connection hints (the compact string a
+    /// native node's `WaveSyncDb::connection_hints()` produces, e.g. carried
+    /// in an invite). Every browser-dialable (WebRTC-direct) address in the
+    /// hints is handed to [`Self::dial_peer`]; the other kinds (QUIC, TCP)
+    /// cannot be dialed from a browser and are ignored. Returns how many
+    /// addresses were dialed (0 when the native peer runs no browser
+    /// listener). Same trust model as `dial_peer`: addresses only, the
+    /// connection is Noise-authenticated and nothing syncs before the group
+    /// HMAC check.
+    pub fn dial_peer_hints(&self, hints: &str) -> Result<usize, WebSyncError> {
+        let hints: crate::hints::PeerHints =
+            hints.parse().map_err(|e: crate::hints::PeerHintsError| {
+                WebSyncError::InvalidMultiaddr(e.to_string())
+            })?;
+        let mut dialed = 0;
+        for addr in hints.dial_addrs() {
+            if addr_is_browser_direct(&addr) {
+                self.dial_peer(&addr.to_string())?;
+                dialed += 1;
+            }
+        }
+        Ok(dialed)
+    }
+
     /// High-level local write.
     ///
     /// Looks up the current shadow entry for each `(table, pk, column)`,
