@@ -163,6 +163,54 @@ Order implied for Phase 1: item 1 with a stable listen port (fixes 3 of the 6 fa
    - Clients drain from any of them. The mailbox epoch and cursor become per-host, so moving to a new relay re-heals instead of losing entries.
 10. **`wavesync_anchor` binary / docker image.** A headless group member or blind mailbox anyone can run. It can be the household's always-on node, and it makes "run your own infrastructure" a one-liner. Hosting the relay itself is documented the same way.
 
+**Item 9: done (2026-12-19). As built.**
+
+- **Server side in the library** (`wavesyncdb::mailbox_host`, native only). The relay's store (`mailbox_store.rs`) and #123/#125 rate gate (`rate_limit.rs`) are *copied* into the library, tables renamed to `_wavesync_mbox_host_topics` / `_wavesync_mbox_host_entries`. Extraction into a shared crate was rejected: the relay crate is built standalone (Dokploy uses the crate directory as build context, so it cannot reach a sibling path crate) and must not pull in SeaORM and the engine. This is the same lockstep-copy pattern the wire codec already uses; the relay's store tests run against the copy too. Store work runs on background workers (appends serialized in admission order, fetches bounded to 4), never on the swarm loop. By default the tables sit in the node's own database. `MailboxHostConfig::db_path` uses a separate WAL + `synchronous=FULL` file instead, as the relay does.
+- **Opt-in**: `with_mailbox_host(true)` / `with_mailbox_host_config(..)`. Off by default; nothing auto-enables it.
+  - **Own-groups mode (default).** Only the topics of this node's groups are served (`Disabled` otherwise). An append is stored only if it opens (AEAD) under that group's mailbox key. That is the group-membership proof for this path: a non-member can neither fill nor read the store.
+  - **`MailboxHostConfig::open()`**: a blind host for any topic, quota-only. This is the relay's trust model, and the anchor uses it.
+- **Advertisement.** Every engine already lists `/wavesync/mailbox/1.0.0` in identify (its request-response behaviour is `Full`, and old clients silently drop inbound requests). So "supports the protocol" cannot identify a host. A host also lists `/wavesync/mailbox-host/1.0.0` as an inbound-only protocol. That marker is never negotiated. The mailbox behaviour is rebuilt with it before the swarm dials or listens, so `behaviour.rs` is untouched.
+- **Client: per-host state.** `GroupState::mailbox_hosts: PeerId → MailboxHostState` holds the cursor, epoch, watermark W, unacked set, heal batch, startup-heal flag and refused flag. The rows persist in `_wavesync_mailbox_hosts`. The #107 dial window stays per group.
+  - **Active hosts**: the primary relay, plus every connected peer that advertised the marker.
+  - **Appends**: one seal is sent to each active host that still lacks the version. Drains and heals run per host.
+  - **Leaving.** A host that becomes unreachable (relay disconnect, the host peer's last connection closes, or a demoted primary) is *deactivated*: unacked is cleared and the startup heal re-armed. Every later local write rewinds a dormant host's W below itself. So when the host comes back, or a host appears for the first time (W = 0), its startup heal from W re-appends everything it missed. Under the old single watermark, a replaced relay never received writes the old relay had acked.
+  - **Migration.** The legacy `_wavesync_meta` keys migrate once to the first primary relay (`mailbox_hosts_migrated` flag). The primary's cursor and W are still mirrored into the legacy keys, so an older binary on the same database stays coherent.
+  - **Consume-once (#104).** Cursors advance only after the applies commit. The apply path and the unregistered-table deferral are unchanged.
+  - **Duplicates.** The same write drained from two hosts is a CRDT no-op.
+- **Kept single:** `NotifyTopic`/push wake (primary relay) and secondary relays (not mailbox hosts; a promoted secondary becomes one, with its own state).
+- **Measured** (`wavesyncdb/tests/mailbox_host.rs`; no relay, mDNS off, peers meet only through hints; 4 tests in 17 s):
+  - `anchor_carries_writes_between_peers_that_never_meet`: A writes, the anchor stores it, A leaves; B starts later, drains the anchor and converges.
+  - `new_host_is_healed_after_old_host_vanishes` (the "relay replaced" case): A's write is on host C1; C1 dies; C2 appears; A heals the write into C2 from C2's W = 0; A leaves; B drains C2.
+  - `own_group_host_stores_member_entries_only`: an outsider (other passphrase) stores 0 entries; a member's write is stored.
+  - `mailbox_host_off_by_default`.
+- **Compatibility (docker e2e, images rebuilt from this tree):** `relay_mailbox` 6/6 (both-offline durability, relay restart mid-flight, ciphertext-only, TTL gap → reconcile, #107 dial steady state and offline fallback) through the per-host client against the unchanged relay; `relay_outage` 9/9 with `--include-ignored` (201.6 s); `dcutr_validation` 3/3. The relay crate is untouched, so old clients are unaffected by construction. A new client's single-relay keys migrate on first contact with the primary relay; `relay_mailbox` exercises that path from fresh databases.
+
+**Item 10: done (2026-12-19), blind mode. As built.**
+
+The new workspace crate `wavesync_anchor` (binary `wavesync-anchor`) is a headless WaveSyncDB node that runs:
+- an open mailbox host (separate fsync-per-append file in Docker);
+- the AutoNAT v2 server (`--autonat-server`, default on);
+- optional relay reservations (`RELAY_ADDR`, `RELAY_FALLBACKS`).
+
+Its own group is private: a fixed topic with a fresh random passphrase per start, so no app peer can join it. It never syncs or acknowledges app data, and its client mailbox is off. It prints `ANCHOR_HINTS=<hints>` and writes them to `ANCHOR_HINTS_FILE`. Clients add them with `with_peer_hints` or `add_peer_hints`; the address cache keeps the anchor after first contact.
+
+**Full-member mode is not built.** A member needs the app's table schema; without it, it would `PushAck` writes it drops as unregistered, and the #107 dial would then skip mailbox appends on the strength of those acks. The member-relay role (Phase 2 item 7) lives on another branch and is not wired in yet. Add it to the anchor once it merges.
+
+Run it:
+
+```sh
+docker build -t wavesync-anchor -f wavesync_anchor/Dockerfile .   # from the repo root
+docker run -d --name anchor -p 4101:4101/udp -v anchor-data:/data \
+  -e RELAY_ADDR=/dns4/relay.example.com/udp/4001/quic-v1/p2p/12D3Koo... \
+  wavesync-anchor
+docker exec anchor cat /data/hints.txt    # give this to clients
+# or without Docker: cargo run -p wavesync_anchor -- --db anchor.db --listen-port 4101
+```
+
+Hosting the relay itself works the same way: `wavesync_relay/Dockerfile` with `EXTERNAL_ADDRESS` and `MAILBOX_DB` (see `wavesync-relay --help` and the comments in that Dockerfile).
+
+Measured: `wavesync_anchor/tests/anchor_bin.rs` spawns the real binary with a separate mailbox file and reads its hints file. Two members that are never online together converge through it in 15 s (the test includes fixed 3 s and 5 s waits).
+
 ### Phase 4: browsers
 11. **Browser ↔ native direct.**
     - Native peers listen on WebRTC-direct (or WebTransport where available), so browsers dial them without a circuit.

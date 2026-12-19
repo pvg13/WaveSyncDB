@@ -2049,6 +2049,8 @@ pub struct WaveSyncDbBuilder {
     autonat_server: bool,
     /// Member relay role; see `with_member_relay`.
     member_relay: bool,
+    /// Mailbox host role; see `with_mailbox_host`.
+    mailbox_host: Option<crate::mailbox_host::MailboxHostConfig>,
     change_channel_capacity: usize,
     tombstone_retention: Option<Option<std::time::Duration>>,
     ios_unspecified_quic_bind: bool,
@@ -2109,6 +2111,7 @@ impl WaveSyncDbBuilder {
             peer_hints: Vec::new(),
             autonat_server: defaults.autonat_server,
             member_relay: defaults.member_relay,
+            mailbox_host: None,
             change_channel_capacity: 1024,
             tombstone_retention: None,
             ios_unspecified_quic_bind: defaults.ios_unspecified_quic_bind,
@@ -2232,6 +2235,34 @@ impl WaveSyncDbBuilder {
     /// without a passphrase get no relay service (no membership proof).
     pub fn with_member_relay(mut self, enabled: bool) -> Self {
         self.member_relay = enabled;
+        self
+    }
+
+    /// Host the mailbox for this node's own groups: other members append
+    /// their sealed writes here and drain them later, exactly as they do on
+    /// the relay, so a both-offline write survives without the relay. Off by
+    /// default; turn it on for always-on desktops and servers, never on
+    /// phones (it costs storage, bandwidth and wake-ups).
+    ///
+    /// Only topics of groups this node belongs to are served, and an append
+    /// is stored only if it decrypts under the group's mailbox key (proof of
+    /// membership). Entries live in `_wavesync_mbox_host_*` tables of this
+    /// node's database (internal, never synced). Limits match the relay's;
+    /// use [`Self::with_mailbox_host_config`] to change them or to serve any
+    /// topic as a blind host.
+    pub fn with_mailbox_host(mut self, enabled: bool) -> Self {
+        self.mailbox_host = enabled.then(crate::mailbox_host::MailboxHostConfig::default);
+        self
+    }
+
+    /// Host the mailbox with explicit limits / access mode; see
+    /// [`Self::with_mailbox_host`] and
+    /// [`MailboxHostConfig`](crate::mailbox_host::MailboxHostConfig).
+    pub fn with_mailbox_host_config(
+        mut self,
+        config: crate::mailbox_host::MailboxHostConfig,
+    ) -> Self {
+        self.mailbox_host = Some(config);
         self
     }
 
@@ -2889,6 +2920,7 @@ impl WaveSyncDbBuilder {
                 .collect(),
             autonat_server: self.autonat_server,
             member_relay: self.member_relay,
+            mailbox_host: self.mailbox_host.clone(),
         };
 
         // Diagnostics counters are owned jointly by the engine task (writer)

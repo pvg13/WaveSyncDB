@@ -1,0 +1,26 @@
+[package]
+name = "wavesync_anchor"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later OR LicenseRef-Commercial"
+description = "Headless always-on WaveSyncDB node: blind mailbox host and AutoNAT server"
+publish = false
+
+[[bin]]
+name = "wavesync-anchor"
+path = "src/main.rs"
+
+# Unlike the relay, the anchor IS a library node, so it depends on the
+# workspace's wavesyncdb and must be built from the repository root
+# (see wavesync_anchor/Dockerfile).
+[dependencies]
+wavesyncdb = { workspace = true }
+tokio = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+sea-orm = { workspace = true }
+wavesyncdb_derive = { path = "../wavesyncdb_derive" }

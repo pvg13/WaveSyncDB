@@ -41,6 +41,38 @@
   then dialed through Noise; nothing syncs before the group check passes.
   New diagnostics: `pex_requests_served`, `pex_addrs_learned`. Additive
   protocol: older peers do not negotiate it and are unaffected.
+- **Mailbox hosting off the relay (M2 item 9).** Any opt-in peer can now
+  serve the mailbox (`/wavesync/mailbox/1.0.0`, unchanged) the way the
+  relay does, so a write made while every other member is offline survives
+  even when the relay is down or replaced.
+  - `WaveSyncDbBuilder::with_mailbox_host(bool)` (off by default; never
+    enable it on phones) hosts the mailbox for this node's own groups and
+    stores an append only if it decrypts under the group's mailbox key.
+    `with_mailbox_host_config(MailboxHostConfig)` sets limits, a separate
+    fsync-per-append SQLite file, or `MailboxHostConfig::open()`: a blind
+    host for any topic (relay trust model). New public module
+    `wavesyncdb::mailbox_host` (`MailboxHostConfig`, `MAILBOX_HOST_MARKER`).
+  - The relay's caps and rate limits (#123/#125) apply unchanged: per-peer
+    and per-public-IP budgets for appends (count and bytes) and fetches,
+    per-entry, per-topic and global byte caps with oldest-first eviction,
+    a 7-day TTL. Entries live in `_wavesync_mbox_host_*` tables (internal,
+    never synced).
+  - Hosts advertise `/wavesync/mailbox-host/1.0.0` (inbound only) in
+    identify. Clients append every write to every reachable host (the
+    primary relay plus connected host peers) and drain all of them. Drain
+    cursor, epoch and the append watermark are now kept per host
+    (`_wavesync_mailbox_hosts`), so a new or returning host is re-healed
+    from its own watermark instead of silently missing writes. The legacy
+    single-relay cursor migrates to the primary relay once and keeps being
+    mirrored for older binaries. No wire change; old relays and old clients
+    are unaffected.
+- **`wavesync_anchor`: headless always-on node (M2 item 10).** A new
+  binary (`wavesync-anchor`, Docker image `wavesync_anchor/Dockerfile`,
+  built from the repo root) that runs a blind mailbox host plus an AutoNAT
+  server, optionally holding relay reservations, and prints / writes its
+  connection hints for clients (`with_peer_hints`). Full group-member mode
+  is not offered (it would need the app's schema).
+
 - **Peers that met before reconnect without the relay or LAN discovery
   (M2).** The peer-address cache (`_wavesync_peer_addrs`) used to hold only
   each connection's remote endpoint: a circuit through the relay, or an

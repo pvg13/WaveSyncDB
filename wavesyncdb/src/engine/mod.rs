@@ -341,6 +341,29 @@ pub struct EngineConfig {
     /// Run a member relay: a circuit relay server for verified members of
     /// our groups only. Off by default. See `engine::member_relay`.
     pub member_relay: bool,
+    /// Serve the mailbox protocol to other peers (M2 item 9). `None`
+    /// (default): this node is a mailbox client only. See
+    /// [`crate::mailbox_host`].
+    pub mailbox_host: Option<crate::mailbox_host::MailboxHostConfig>,
+}
+
+/// Next finished mailbox-host response, or pending forever when the host
+/// role is off (keeps the `select!` arm inert).
+async fn recv_host_response(
+    rx: &mut Option<
+        mpsc::UnboundedReceiver<(
+            crate::mailbox_host::Reply,
+            crate::wire::mailbox_protocol::MailboxResponse,
+        )>,
+    >,
+) -> Option<(
+    crate::mailbox_host::Reply,
+    crate::wire::mailbox_protocol::MailboxResponse,
+)> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Default for [`EngineConfig::remote_apply_queue_capacity`].
@@ -377,6 +400,7 @@ impl Default for EngineConfig {
             hinted_peers: Vec::new(),
             autonat_server: false,
             member_relay: false,
+            mailbox_host: None,
         }
     }
 }
@@ -1067,6 +1091,46 @@ async fn run_engine(
         tracing::info!("Member relay enabled: relaying circuits for verified group members only");
     }
 
+    // Opt-in mailbox host role (M2 item 9). Started before the swarm dials
+    // or listens; on success the mailbox behaviour is rebuilt to also list
+    // the host marker (inbound only) so identify advertises the role.
+    let (mailbox_host, mailbox_host_rx) = match config.mailbox_host.as_ref() {
+        Some(cfg) => {
+            match crate::mailbox_host::MailboxHostRuntime::start(
+                cfg,
+                db.get_sqlite_connection_pool().clone(),
+            )
+            .await
+            {
+                Ok((runtime, rx)) => {
+                    swarm.behaviour_mut().mailbox = request_response::Behaviour::new(
+                        [
+                            (
+                                mailbox_protocol::MAILBOX_PROTOCOL,
+                                request_response::ProtocolSupport::Full,
+                            ),
+                            (
+                                crate::mailbox_host::MAILBOX_HOST_MARKER,
+                                request_response::ProtocolSupport::Inbound,
+                            ),
+                        ],
+                        request_response::Config::default(),
+                    );
+                    tracing::info!(
+                        open = cfg.open,
+                        "mailbox host enabled: serving the mailbox protocol to peers"
+                    );
+                    (Some(runtime), Some(rx))
+                }
+                Err(e) => {
+                    tracing::warn!("mailbox host disabled: store failed to open: {e}");
+                    (None, None)
+                }
+            }
+        }
+        None => (None, None),
+    };
+
     let local_peer_id = keypair.public().to_peer_id();
     tracing::info!("Local libp2p PeerId (persistent): {local_peer_id}");
 
@@ -1174,16 +1238,24 @@ async fn run_engine(
         verified_peers: std::collections::HashSet::new(),
         pending_sync_peers: std::collections::HashMap::new(),
         pending_pushes: std::collections::BTreeMap::new(),
-        mailbox_cursor: mailbox_meta.cursor,
-        mailbox_epoch: mailbox_meta.epoch,
-        mailbox_acked_version: mailbox_meta.acked_version,
-        mailbox_unacked: std::collections::BTreeSet::new(),
-        mailbox_startup_healed: false,
-        mailbox_drain_in_flight: false,
-        mailbox_drain_applied: 0,
-        mailbox_heal: None,
+        mailbox_hosts: std::collections::HashMap::new(),
+        mailbox_legacy: Some(mailbox_meta),
+        mailbox_hosts_loaded: false,
+        mailbox_unloaded_min_write: None,
         mailbox_deferred: std::collections::HashMap::new(),
     };
+    let mut default_group = default_group;
+    match shadow::get_mailbox_host_rows(&default_group.db).await {
+        Ok((rows, migrated)) => {
+            mailbox_manager::apply_loaded_hosts(&mut default_group, rows, migrated)
+        }
+        Err(e) => {
+            // Degrade to "no host rows": the primary relay re-migrates from
+            // the legacy keys, any other host heals from scratch.
+            tracing::warn!("failed to load mailbox host rows: {e}");
+            default_group.mailbox_hosts_loaded = true;
+        }
+    }
     let mut groups = HashMap::new();
     groups.insert(default_effective_topic.clone(), default_group);
     let mut engine = EngineRunner {
@@ -1228,6 +1300,9 @@ async fn run_engine(
         pending_push_reqs: std::collections::HashMap::new(),
         pending_mailbox_appends: std::collections::HashMap::new(),
         pending_mailbox_fetches: std::collections::HashMap::new(),
+        mailbox_peer_hosts: std::collections::HashSet::new(),
+        mailbox_host,
+        mailbox_host_rx,
         mailbox_task_tx,
         mailbox_task_rx,
         relayed_conn_ids: std::collections::HashMap::new(),
@@ -1344,40 +1419,23 @@ pub(crate) struct GroupState {
     /// once every connected peer has acked it (or proven converged), and the
     /// oldest is evicted to the reconcile backstop on overflow.
     pub(crate) pending_pushes: std::collections::BTreeMap<u64, PendingPush>,
-    /// Relay-mailbox drain cursor: last mailbox seq applied locally.
-    /// Persisted (`shadow::set_mailbox_cursor`) only after the drained
-    /// entries' applies commit.
-    pub(crate) mailbox_cursor: u64,
-    /// The relay log epoch the cursor belongs to (`None` before the first
-    /// drain). A mismatch on fetch = relay log reset = gap fallback.
-    pub(crate) mailbox_epoch: Option<u64>,
-    /// Mailbox heal cursor / watermark W. Invariant: W is strictly below
-    /// every version in `mailbox_unacked`, so a healing delta built from
-    /// `get_changes_since(W)` always covers everything un-appended. Advanced
-    /// to the current stamp only when nothing local is outstanding;
-    /// persisted via `shadow::set_mailbox_acked_version`.
-    pub(crate) mailbox_acked_version: u64,
-    /// Local-write `db_version`s whose mailbox append has not been acked
-    /// (in-flight, failed, or never sent because the relay was away).
-    /// In-memory only — a restart falls back to the one-shot startup heal.
-    pub(crate) mailbox_unacked: std::collections::BTreeSet<u64>,
-    /// Whether this session's one-shot startup heal has run (or was proven
-    /// unnecessary). Gates the watermark freshness advance: before the
-    /// startup heal, W's lag is exactly what covers a previous session's
-    /// stranded writes.
-    pub(crate) mailbox_startup_healed: bool,
-    /// A drain session (possibly multi-page) is in flight — dedups the
-    /// reservation-accepted and push-wake triggers racing each other.
-    pub(crate) mailbox_drain_in_flight: bool,
-    /// Entries applied so far in the current drain session (for the
-    /// `MailboxDrained` completion event).
-    pub(crate) mailbox_drain_applied: u64,
-    /// Active healing-delta batch. W advances to its `to` only when every
-    /// chunk is acked. See [`mailbox_manager::MailboxHeal`].
-    pub(crate) mailbox_heal: Option<mailbox_manager::MailboxHeal>,
+    /// Mailbox client state per host (the primary relay and any anchor
+    /// peers), keyed by host PeerId and persisted in
+    /// `_wavesync_mailbox_hosts`. See `mailbox_manager` (M2 item 9).
+    pub(crate) mailbox_hosts:
+        std::collections::HashMap<libp2p::PeerId, mailbox_manager::MailboxHostState>,
+    /// Legacy single-relay mailbox state (`_wavesync_meta` keys) not yet
+    /// migrated to a host row; taken over by the first primary relay.
+    pub(crate) mailbox_legacy: Option<shadow::MailboxMeta>,
+    /// The persisted host rows are loaded (joined groups load them off the
+    /// loop). Host state is never created before this.
+    pub(crate) mailbox_hosts_loaded: bool,
+    /// Lowest local write version seen before the host rows loaded; those
+    /// hosts' watermarks are rewound below it on load.
+    pub(crate) mailbox_unloaded_min_write: Option<u64>,
     /// #107 dial: local-write versions currently inside their ack-threshold
     /// window, mapped to the deadline after which the append goes out
-    /// anyway. Always a subset of `mailbox_unacked` — a deferred version
+    /// anyway. Always a subset of every reachable host's unacked set — a deferred version
     /// still blocks the watermark, so a crash inside the window is covered
     /// by the next session's startup heal. Empty when the dial is off.
     pub(crate) mailbox_deferred: std::collections::HashMap<u64, tokio::time::Instant>,
@@ -1637,11 +1695,25 @@ struct EngineRunner {
         request_response::OutboundRequestId,
         mailbox_manager::MailboxAppendCtx,
     >,
-    /// In-flight mailbox fetches: request id -> `(effective_topic,
+    /// In-flight mailbox fetches: request id -> `(effective_topic, host,
     /// after_seq)` (the cursor the fetch was issued from, needed for the
     /// gap predicate on the response).
-    pub(crate) pending_mailbox_fetches:
-        std::collections::HashMap<request_response::OutboundRequestId, (String, u64)>,
+    pub(crate) pending_mailbox_fetches: std::collections::HashMap<
+        request_response::OutboundRequestId,
+        (String, libp2p::PeerId, u64),
+    >,
+    /// Connected peers that advertised the mailbox host marker in identify
+    /// (M2 item 9). Removed when their last connection closes.
+    pub(crate) mailbox_peer_hosts: std::collections::HashSet<libp2p::PeerId>,
+    /// This node's own mailbox host role (`with_mailbox_host`), if enabled.
+    pub(crate) mailbox_host: Option<crate::mailbox_host::MailboxHostRuntime>,
+    /// Finished host-role responses, answered on the swarm loop.
+    pub(crate) mailbox_host_rx: Option<
+        mpsc::UnboundedReceiver<(
+            crate::mailbox_host::Reply,
+            crate::wire::mailbox_protocol::MailboxResponse,
+        )>,
+    >,
     /// Channel for spawned mailbox tasks (drain apply, heal build) to report
     /// back to the event loop.
     pub(crate) mailbox_task_tx: mpsc::Sender<mailbox_manager::MailboxTaskMsg>,
@@ -2637,15 +2709,10 @@ impl EngineRunner {
         // never arrive on the old substream.
         self.push_pending_registrations.clear();
         // Same for in-flight mailbox traffic: appends/fetches on the dead
-        // connection never resolve. Their versions stay in `mailbox_unacked`
-        // (the healing path covers them after reconnect); release drain/heal
-        // sessions so the post-reconnect triggers re-arm.
-        self.pending_mailbox_appends.clear();
-        self.pending_mailbox_fetches.clear();
-        for g in self.groups.values_mut() {
-            g.mailbox_drain_in_flight = false;
-            g.mailbox_heal = None;
-        }
+        // connection never resolve. The relay's host state is deactivated
+        // (its startup heal from W covers the backlog after reconnect);
+        // other mailbox hosts are unaffected.
+        self.mailbox_host_lost(peer_id);
         // The reservation died with the connection; clear both idempotency
         // flags so the immediate reconnect path below can re-arm.
         self.circuit_listen_pending = false;
@@ -3084,6 +3151,11 @@ impl EngineRunner {
                 Some((peer, req)) = self.reconcile_req_rx.recv() => {
                     // Off-loop-built reconcile digest (#82) — send it on the swarm.
                     self.swarm.behaviour_mut().snapshot.send_request(&peer, req);
+                },
+                Some((channel, response)) = recv_host_response(&mut self.mailbox_host_rx) => {
+                    if self.swarm.behaviour_mut().mailbox.send_response(channel, response).is_err() {
+                        tracing::debug!("mailbox host: requester went away before the response");
+                    }
                 },
                 Some(msg) = self.mailbox_task_rx.recv() => {
                     // Spawned mailbox work (drain apply / heal build) reporting
@@ -3776,6 +3848,14 @@ impl EngineRunner {
                 identify::Event::Received { peer_id, info, .. },
             )) => {
                 tracing::info!("Received identify info: {:?}", info.protocol_version);
+                if info
+                    .protocols
+                    .contains(&crate::mailbox_host::MAILBOX_HOST_MARKER)
+                    && !self.infrastructure_peers.contains(&peer_id)
+                    && peer_id != self.local_peer_id
+                {
+                    self.on_mailbox_peer_host_identified(peer_id);
+                }
                 // Remember the peer's listen addresses for the address cache.
                 // Held until the peer proves group membership; see
                 // `learned_listen_addrs` / `persist_learned_addrs`.
@@ -4048,6 +4128,13 @@ impl EngineRunner {
                         });
                     }
                 }
+                if let Some(h) = self.mailbox_host.as_mut() {
+                    h.on_connection_established(
+                        connection_id,
+                        peer_id,
+                        endpoint.get_remote_address(),
+                    );
+                }
                 self.handle_connection_established(peer_id, &endpoint).await;
             }
             SwarmEvent::ConnectionClosed {
@@ -4084,6 +4171,12 @@ impl EngineRunner {
                     if ids.is_empty() {
                         self.pending_demotions.remove(&peer_id);
                     }
+                }
+                if let Some(h) = self.mailbox_host.as_mut() {
+                    h.on_connection_closed(connection_id, peer_id);
+                }
+                if num_established == 0 && self.mailbox_peer_hosts.remove(&peer_id) {
+                    self.mailbox_host_lost(peer_id);
                 }
                 self.handle_connection_closed(peer_id, num_established);
             }

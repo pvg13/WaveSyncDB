@@ -902,6 +902,154 @@ pub(crate) async fn set_mailbox_acked_version(
     Ok(())
 }
 
+/// One mailbox host's persisted client state (M2 item 9): the drain cursor
+/// and epoch for that host's log, and the append watermark W for that host.
+/// Keyed by the host's PeerId string. See `engine::mailbox_manager`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MailboxHostRow {
+    pub cursor: u64,
+    pub epoch: Option<u64>,
+    pub acked_version: u64,
+}
+
+/// `_wavesync_meta` flag set once the legacy single-relay keys
+/// (`mailbox_cursor` / `mailbox_epoch` / `mailbox_acked_version`) have been
+/// copied into the per-host table under the primary relay's PeerId.
+const MAILBOX_HOSTS_MIGRATED_KEY: &str = "mailbox_hosts_migrated";
+
+async fn ensure_mailbox_hosts_table(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    db.execute_unprepared(
+        "CREATE TABLE IF NOT EXISTS _wavesync_mailbox_hosts (
+            host          TEXT PRIMARY KEY,
+            cursor        INTEGER NOT NULL DEFAULT 0,
+            epoch         INTEGER,
+            acked_version INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Load every persisted mailbox host row plus the legacy-migration flag.
+pub(crate) async fn get_mailbox_host_rows(
+    db: &impl ConnectionTrait,
+) -> Result<(Vec<(String, MailboxHostRow)>, bool), DbErr> {
+    ensure_mailbox_hosts_table(db).await?;
+    #[derive(Debug, FromQueryResult)]
+    struct Row {
+        host: String,
+        cursor: i64,
+        epoch: Option<i64>,
+        acked_version: i64,
+    }
+    let rows = Row::find_by_statement(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "SELECT host, cursor, epoch, acked_version FROM _wavesync_mailbox_hosts",
+    ))
+    .all(db)
+    .await?;
+    #[derive(Debug, FromQueryResult)]
+    struct Flag {
+        #[allow(dead_code)]
+        value: Vec<u8>,
+    }
+    let migrated = Flag::find_by_statement(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "SELECT value FROM _wavesync_meta WHERE key = $1",
+        [MAILBOX_HOSTS_MIGRATED_KEY.into()],
+    ))
+    .one(db)
+    .await?
+    .is_some();
+    Ok((
+        rows.into_iter()
+            .map(|r| {
+                (
+                    r.host,
+                    MailboxHostRow {
+                        cursor: r.cursor as u64,
+                        epoch: r.epoch.map(|e| e as u64),
+                        acked_version: r.acked_version as u64,
+                    },
+                )
+            })
+            .collect(),
+        migrated,
+    ))
+}
+
+/// Write a host's full row (used when a host's state is first created, so
+/// a migrated watermark is never lost to a partial upsert).
+pub(crate) async fn put_mailbox_host_row(
+    db: &impl ConnectionTrait,
+    host: &str,
+    row: MailboxHostRow,
+) -> Result<(), DbErr> {
+    ensure_mailbox_hosts_table(db).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT OR REPLACE INTO _wavesync_mailbox_hosts (host, cursor, epoch, acked_version)
+         VALUES ($1, $2, $3, $4)",
+        [
+            host.into(),
+            (row.cursor as i64).into(),
+            row.epoch.map(|e| e as i64).into(),
+            (row.acked_version as i64).into(),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Mark the legacy single-relay mailbox keys as migrated (idempotent).
+pub(crate) async fn set_mailbox_hosts_migrated(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT OR REPLACE INTO _wavesync_meta (key, value) VALUES ($1, $2)",
+        [MAILBOX_HOSTS_MIGRATED_KEY.into(), vec![1u8].into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Persist one host's drain cursor + epoch. Written only after the drained
+/// entries' applies commit (same consume-once rule as the legacy cursor).
+pub(crate) async fn set_mailbox_host_cursor(
+    db: &impl ConnectionTrait,
+    host: &str,
+    cursor: u64,
+    epoch: u64,
+) -> Result<(), DbErr> {
+    ensure_mailbox_hosts_table(db).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT INTO _wavesync_mailbox_hosts (host, cursor, epoch, acked_version)
+         VALUES ($1, $2, $3, 0)
+         ON CONFLICT(host) DO UPDATE SET cursor = excluded.cursor, epoch = excluded.epoch",
+        [host.into(), (cursor as i64).into(), (epoch as i64).into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Persist one host's append watermark W.
+pub(crate) async fn set_mailbox_host_acked_version(
+    db: &impl ConnectionTrait,
+    host: &str,
+    version: u64,
+) -> Result<(), DbErr> {
+    ensure_mailbox_hosts_table(db).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT INTO _wavesync_mailbox_hosts (host, cursor, epoch, acked_version)
+         VALUES ($1, 0, NULL, $2)
+         ON CONFLICT(host) DO UPDATE SET acked_version = excluded.acked_version",
+        [host.into(), (version as i64).into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// The exclusion cutoff: tombstones with `deleted_ts < cutoff` are treated
 /// as nonexistent EVERYWHERE (wire, digests, RBSR, conflict gates). `None`
 /// disables retention. Absent key = the 7-day default.
@@ -1188,6 +1336,60 @@ mod tests {
         assert_eq!(meta.cursor, 0);
         assert_eq!(meta.epoch, Some(8));
         assert_eq!(meta.acked_version, 17);
+    }
+
+    #[tokio::test]
+    async fn test_mailbox_host_rows_roundtrip() {
+        let db = setup_db().await;
+        let (rows, migrated) = get_mailbox_host_rows(&db).await.unwrap();
+        assert!(rows.is_empty() && !migrated);
+
+        put_mailbox_host_row(
+            &db,
+            "relay",
+            MailboxHostRow {
+                cursor: 5,
+                epoch: Some(u64::MAX),
+                acked_version: 9,
+            },
+        )
+        .await
+        .unwrap();
+        // Partial upserts keep the other columns.
+        set_mailbox_host_cursor(&db, "relay", 6, u64::MAX)
+            .await
+            .unwrap();
+        set_mailbox_host_acked_version(&db, "anchor", 3)
+            .await
+            .unwrap();
+        set_mailbox_host_cursor(&db, "anchor", 2, 11).await.unwrap();
+        set_mailbox_hosts_migrated(&db).await.unwrap();
+        set_mailbox_hosts_migrated(&db).await.unwrap();
+
+        let (mut rows, migrated) = get_mailbox_host_rows(&db).await.unwrap();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(migrated);
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "anchor".to_string(),
+                    MailboxHostRow {
+                        cursor: 2,
+                        epoch: Some(11),
+                        acked_version: 3
+                    }
+                ),
+                (
+                    "relay".to_string(),
+                    MailboxHostRow {
+                        cursor: 6,
+                        epoch: Some(u64::MAX),
+                        acked_version: 9
+                    }
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

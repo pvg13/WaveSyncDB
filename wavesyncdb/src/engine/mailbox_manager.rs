@@ -46,11 +46,40 @@
 //! a key derived from the same group root; failure ⇒ payload never applied).
 //! Do not add a separate HMAC on top.
 
+//!
+//! ## Several hosts (M2 item 9)
+//!
+//! The relay is one mailbox host among possibly several: any connected peer
+//! that advertises [`crate::mailbox_host::MAILBOX_HOST_MARKER`] in identify
+//! serves the same protocol (an "anchor"). Every local write is appended to
+//! every reachable host and every host is drained, so the mailbox survives
+//! the relay being down or replaced. All client state that is about a log —
+//! drain cursor + epoch, watermark W, unacked set, heal batch, startup heal —
+//! is kept **per host** (`GroupState::mailbox_hosts`, keyed by the host's
+//! PeerId, persisted in `_wavesync_mailbox_hosts`), so a host that was away,
+//! or is new, re-heals from its own W instead of inheriting another host's
+//! coverage. Only the #107 dial window is per group (it is about peer acks).
+//!
+//! * The legacy single-relay keys in `_wavesync_meta` migrate once to the
+//!   first primary relay seen (`mailbox_hosts_migrated` flag), and the
+//!   primary relay's state keeps being mirrored into them so an older binary
+//!   opening the same database still finds a coherent cursor and W.
+//! * A host that stops being reachable is *deactivated*: its in-memory
+//!   unacked set is dropped and its startup heal re-armed. W stays persisted
+//!   (≤ every unacked version, by the invariant), and every later local
+//!   write rewinds a dormant host's W below itself, so the next startup heal
+//!   from W covers everything the host missed.
+//! * Duplicate deliveries (the same write drained from two hosts) are
+//!   harmless: the per-column CRDT apply is idempotent. Each host's cursor
+//!   advances only after its entries' applies commit (consume-once rule).
+
 use super::*;
 use crate::mailbox_seal;
+use crate::shadow::MailboxHostRow;
 use crate::wire::mailbox_protocol::{
-    MailboxEntry, MailboxRequest, MailboxResponse, b64, fetch_gap_detected,
+    MailboxEntry, MailboxErrorKind, MailboxRequest, MailboxResponse, b64, fetch_gap_detected,
 };
+use libp2p::PeerId;
 
 /// Fetch page bounds. 256 entries / 4 MiB per page keeps a single response
 /// comfortably under the protocol's 16 MiB frame cap while letting a backlog
@@ -66,32 +95,117 @@ const HEAL_CHUNK_BYTES: usize = 1024 * 1024;
 /// An in-flight append, keyed by its outbound request id.
 pub(crate) struct MailboxAppendCtx {
     pub effective_topic: String,
+    /// The mailbox host the append went to.
+    pub host: PeerId,
     /// Fast path: the local `db_version` this entry carries (removed from
-    /// `mailbox_unacked` on ack). `None` for healing-delta chunks, whose
-    /// coverage is tracked on `GroupState::mailbox_heal` instead.
+    /// the host's unacked set on ack). `None` for healing-delta chunks, whose
+    /// coverage is tracked on the host's `heal` batch instead.
     pub version: Option<u64>,
 }
 
-/// An active healing-delta batch (see `GroupState::mailbox_heal`). The
-/// watermark moves to `to` only when every chunk is acked. (The build's
-/// `from` is the watermark itself and needs no copy here — it only travels
-/// on `MailboxTaskMsg::HealReady` for logging.)
+/// An active healing-delta batch for one host (see
+/// [`MailboxHostState::heal`]). The host's watermark moves to `to` only when
+/// every chunk is acked.
 pub(crate) struct MailboxHeal {
     pub to: u64,
     /// Chunks still awaiting their ack.
     pub remaining: usize,
-    /// The unacked local versions the delta covers — the snapshot of
-    /// `mailbox_unacked` taken when the delta was built. Versions dispatched
-    /// AFTER the build are not in the delta and must stay unacked.
+    /// The unacked local versions the delta covers — the snapshot of the
+    /// host's unacked set taken when the delta was built. Versions
+    /// dispatched AFTER the build are not in the delta and must stay unacked.
     pub covers: Vec<u64>,
+}
+
+/// One mailbox host's client state for one group.
+#[derive(Default)]
+pub(crate) struct MailboxHostState {
+    /// Last seq of this host's log applied locally. Persisted only after the
+    /// drained entries' applies commit.
+    pub cursor: u64,
+    /// The host log's epoch the cursor belongs to (`None` before the first
+    /// drain). A mismatch on fetch = log reset = gap fallback.
+    pub epoch: Option<u64>,
+    /// Watermark W. Invariant: W is strictly below every version in
+    /// `unacked`, so a healing delta built from `get_changes_since(W)`
+    /// covers everything this host hasn't acked.
+    pub acked_version: u64,
+    /// Local-write versions whose append to this host is not acked yet.
+    pub unacked: std::collections::BTreeSet<u64>,
+    /// This activation's one-shot startup heal has run (or was unnecessary).
+    /// Gates the watermark freshness advance.
+    pub startup_healed: bool,
+    pub drain_in_flight: bool,
+    pub drain_applied: u64,
+    pub heal: Option<MailboxHeal>,
+    /// The host answered `Disabled` for this group's topic (no mailbox, or
+    /// not hosting this topic). Skipped until it reconnects.
+    pub refused: bool,
+    /// Created in memory by a sync path; its full row isn't on disk yet.
+    pub persist_pending: bool,
+    /// Taken over from the legacy single-relay keys: writing the full row
+    /// also records the migration.
+    pub from_legacy: bool,
+}
+
+impl MailboxHostState {
+    pub(crate) fn from_row(row: MailboxHostRow) -> Self {
+        Self {
+            cursor: row.cursor,
+            epoch: row.epoch,
+            acked_version: row.acked_version,
+            ..Self::default()
+        }
+    }
+
+    fn row(&self) -> MailboxHostRow {
+        MailboxHostRow {
+            cursor: self.cursor,
+            epoch: self.epoch,
+            acked_version: self.acked_version,
+        }
+    }
+
+    /// The host stopped being reachable: drop in-flight bookkeeping and
+    /// re-arm the startup heal (W stays — it bounds what the heal covers).
+    fn deactivate(&mut self) {
+        self.unacked.clear();
+        self.startup_healed = false;
+        self.heal = None;
+        self.drain_in_flight = false;
+        self.drain_applied = 0;
+    }
+}
+
+/// Apply persisted host rows to a group (startup / join). Hosts already in
+/// memory win (cannot happen before `mailbox_hosts_loaded`, kept defensive).
+pub(crate) fn apply_loaded_hosts(
+    g: &mut GroupState,
+    rows: Vec<(String, MailboxHostRow)>,
+    migrated: bool,
+) {
+    for (host, row) in rows {
+        match host.parse::<PeerId>() {
+            Ok(pid) => {
+                g.mailbox_hosts
+                    .entry(pid)
+                    .or_insert_with(|| MailboxHostState::from_row(row));
+            }
+            Err(_) => tracing::debug!("ignoring mailbox host row with invalid peer id"),
+        }
+    }
+    if migrated {
+        g.mailbox_legacy = None;
+    }
+    g.mailbox_hosts_loaded = true;
 }
 
 /// Messages sent from spawned mailbox tasks back to the engine loop.
 pub(crate) enum MailboxTaskMsg {
-    /// One drained page has been decrypted and applied; the cursor is
+    /// One drained page has been decrypted and applied; the host's cursor is
     /// persisted through `last_seq`.
     DrainPageDone {
         effective_topic: String,
+        host: PeerId,
         last_seq: u64,
         epoch: u64,
         applied: u64,
@@ -107,6 +221,7 @@ pub(crate) enum MailboxTaskMsg {
     /// A healing delta is sealed and ready to append (possibly chunked).
     HealReady {
         effective_topic: String,
+        host: PeerId,
         from: u64,
         to: u64,
         covers: Vec<u64>,
@@ -118,8 +233,15 @@ pub(crate) enum MailboxTaskMsg {
     /// advance W directly so healing doesn't spin.
     HealEmpty {
         effective_topic: String,
+        host: PeerId,
         to: u64,
         covers: Vec<u64>,
+    },
+    /// A joined group's persisted host rows finished loading.
+    HostsLoaded {
+        effective_topic: String,
+        rows: Vec<(String, MailboxHostRow)>,
+        migrated: bool,
     },
 }
 
@@ -153,17 +275,20 @@ pub(super) fn due_deferred(
 }
 
 /// Full peer-ack coverage arrived for `version`. If it was still inside its
-/// dial window, settle it out of BOTH tracking sets — the append is skipped
-/// for good (the data provably lives on the acking replicas, and the
-/// watermark may now advance past it on the next idle tick). Returns whether
-/// a skip actually happened (drives the diagnostics counter).
+/// dial window, settle it out of the window AND every host's unacked set —
+/// the append is skipped for good (the data provably lives on the acking
+/// replicas, and each host's watermark may now advance past it on the next
+/// idle tick). Returns whether a skip actually happened (drives the
+/// diagnostics counter).
 pub(super) fn settle_covered(
-    unacked: &mut std::collections::BTreeSet<u64>,
+    hosts: &mut std::collections::HashMap<libp2p::PeerId, MailboxHostState>,
     deferred: &mut std::collections::HashMap<u64, tokio::time::Instant>,
     version: u64,
 ) -> bool {
     if deferred.remove(&version).is_some() {
-        unacked.remove(&version);
+        for h in hosts.values_mut() {
+            h.unacked.remove(&version);
+        }
         true
     } else {
         false
@@ -244,6 +369,27 @@ pub(crate) struct DrainPageOutcome {
     pub last_seq: u64,
 }
 
+/// Where a drain page persists its cursor: the host's row, plus the legacy
+/// single-relay keys when the host is the primary relay (so an older binary
+/// opening this database sees a coherent cursor).
+pub(crate) struct CursorSink<'a> {
+    pub host: &'a str,
+    pub mirror_legacy: bool,
+}
+
+async fn persist_cursor(
+    db: &DatabaseConnection,
+    sink: &CursorSink<'_>,
+    cursor: u64,
+    epoch: u64,
+) -> Result<(), sea_orm::DbErr> {
+    shadow::set_mailbox_host_cursor(db, sink.host, cursor, epoch).await?;
+    if sink.mirror_legacy {
+        shadow::set_mailbox_cursor(db, cursor, epoch).await?;
+    }
+    Ok(())
+}
+
 /// Decrypt and apply one fetched mailbox page, persisting the cursor after
 /// each consumed entry. Factored out of the drain task's spawn so the
 /// per-entry consume/defer policy is unit-testable without a relay or swarm.
@@ -270,6 +416,7 @@ pub(crate) async fn apply_drain_page(
     local_site: crate::messages::NodeId,
     entries: &[MailboxEntry],
     epoch: u64,
+    sink: &CursorSink<'_>,
 ) -> DrainPageOutcome {
     let mut applied = 0u64;
     let mut tampered = false;
@@ -354,7 +501,7 @@ pub(crate) async fn apply_drain_page(
         cursor = *seq;
         // Persist after the apply committed — crash between apply
         // and cursor write re-fetches (idempotent), never skips.
-        if let Err(e) = shadow::set_mailbox_cursor(db, cursor, epoch).await {
+        if let Err(e) = persist_cursor(db, sink, cursor, epoch).await {
             tracing::warn!("failed to persist mailbox cursor: {e}");
             break;
         }
@@ -376,8 +523,9 @@ pub(crate) async fn apply_drain_page(
 }
 
 impl EngineRunner {
-    /// The relay peer to talk mailbox to, if one is connected.
-    fn mailbox_relay_peer(&self) -> Option<libp2p::PeerId> {
+    /// The primary relay, if connected — always a mailbox host (when the
+    /// client mailbox is enabled).
+    pub(super) fn mailbox_relay_peer(&self) -> Option<PeerId> {
         match self.relay_state {
             RelayState::Connected { relay_peer_id, .. }
             | RelayState::Listening { relay_peer_id } => Some(relay_peer_id),
@@ -385,31 +533,156 @@ impl EngineRunner {
         }
     }
 
-    /// Recompute the group's watermark toward `candidate` (or away from it,
-    /// if an unacked version forces a rewind), persisting on change.
-    async fn set_mailbox_watermark(&mut self, effective_topic: &str, candidate: u64) {
+    /// Every mailbox host reachable right now: the primary relay plus each
+    /// connected peer that advertised the host marker.
+    pub(super) fn mailbox_active_hosts(&self) -> Vec<PeerId> {
+        if !self.config.mailbox_enabled {
+            return Vec::new();
+        }
+        let mut hosts: Vec<PeerId> = self.mailbox_relay_peer().into_iter().collect();
+        for p in &self.mailbox_peer_hosts {
+            if !hosts.contains(p) && self.swarm.is_connected(p) {
+                hosts.push(*p);
+            }
+        }
+        hosts
+    }
+
+    /// Make sure `host` has state in the group (sync: a new state is
+    /// written to disk on the next async opportunity, `persist_pending`).
+    /// False until the group's persisted host rows are loaded.
+    fn ensure_mailbox_host(&mut self, effective_topic: &str, host: PeerId) -> bool {
+        let primary = self.mailbox_relay_peer();
+        let Some(g) = self.groups.get_mut(effective_topic) else {
+            return false;
+        };
+        if !g.mailbox_hosts_loaded {
+            return false;
+        }
+        if g.mailbox_hosts.contains_key(&host) {
+            return true;
+        }
+        let state = match (primary == Some(host), g.mailbox_legacy.take()) {
+            (true, Some(meta)) => {
+                tracing::info!(
+                    topic = %short_topic(effective_topic),
+                    %host,
+                    "mailbox: migrating single-relay cursor/watermark to the primary relay"
+                );
+                MailboxHostState {
+                    cursor: meta.cursor,
+                    epoch: meta.epoch,
+                    acked_version: meta.acked_version,
+                    persist_pending: true,
+                    from_legacy: true,
+                    ..MailboxHostState::default()
+                }
+            }
+            (_, legacy) => {
+                g.mailbox_legacy = legacy;
+                tracing::info!(
+                    topic = %short_topic(effective_topic),
+                    %host,
+                    "mailbox: new host — it will be healed from scratch"
+                );
+                MailboxHostState {
+                    persist_pending: true,
+                    ..MailboxHostState::default()
+                }
+            }
+        };
+        g.mailbox_hosts.insert(host, state);
+        true
+    }
+
+    /// Write a host's full row if it was created by a sync path. Inline
+    /// (awaited on the loop) so it can never overwrite a newer watermark.
+    async fn persist_mailbox_host_if_pending(&mut self, effective_topic: &str, host: PeerId) {
         let Some(g) = self.groups.get_mut(effective_topic) else {
             return;
         };
-        let w = effective_watermark(candidate, &g.mailbox_unacked);
-        if w == g.mailbox_acked_version {
+        let Some(h) = g.mailbox_hosts.get_mut(&host) else {
+            return;
+        };
+        if !h.persist_pending {
             return;
         }
-        g.mailbox_acked_version = w;
+        let row = h.row();
+        let from_legacy = h.from_legacy;
+        let db = g.db.clone();
+        match shadow::put_mailbox_host_row(&db, &host.to_string(), row).await {
+            Ok(()) => {
+                if from_legacy && let Err(e) = shadow::set_mailbox_hosts_migrated(&db).await {
+                    tracing::warn!("failed to record mailbox migration: {e}");
+                    return;
+                }
+                if let Some(h) = self
+                    .groups
+                    .get_mut(effective_topic)
+                    .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                {
+                    h.persist_pending = false;
+                    h.from_legacy = false;
+                }
+            }
+            Err(e) => tracing::warn!("failed to persist mailbox host row: {e}"),
+        }
+    }
+
+    /// Recompute one host's watermark toward `candidate` (or away from it,
+    /// if an unacked version forces a rewind), persisting on change.
+    async fn set_mailbox_watermark(&mut self, effective_topic: &str, host: PeerId, candidate: u64) {
+        self.persist_mailbox_host_if_pending(effective_topic, host)
+            .await;
+        let mirror = self.mailbox_relay_peer() == Some(host);
+        let Some(g) = self.groups.get_mut(effective_topic) else {
+            return;
+        };
+        let Some(h) = g.mailbox_hosts.get_mut(&host) else {
+            return;
+        };
+        let w = effective_watermark(candidate, &h.unacked);
+        if w == h.acked_version {
+            return;
+        }
+        h.acked_version = w;
         let db = g.db.clone();
         // Persisted inline (the loop already awaits DB work in its arms) so
         // watermark writes stay ordered — a spawned persist could race an
         // older value over a newer one.
-        if let Err(e) = shadow::set_mailbox_acked_version(&db, w).await {
+        if let Err(e) = shadow::set_mailbox_host_acked_version(&db, &host.to_string(), w).await {
             tracing::warn!("failed to persist mailbox watermark: {e}");
+        }
+        if mirror && let Err(e) = shadow::set_mailbox_acked_version(&db, w).await {
+            tracing::warn!("failed to persist legacy mailbox watermark: {e}");
         }
     }
 
-    /// Fast-path append: seal `changeset` and send it to the relay's mailbox.
-    /// Called from `handle_local_changeset` alongside the peer fan-out (in
-    /// parallel — the fan-out never waits on the relay round-trip). If the
-    /// relay isn't reachable, the version is still recorded as unacked so
-    /// the healing path covers it on reconnect.
+    /// Keep the not-yet-migrated legacy watermark below a new local write,
+    /// exactly as the single-relay client did on every write.
+    async fn rewind_legacy_watermark(&mut self, effective_topic: &str, version: u64) {
+        let Some(g) = self.groups.get_mut(effective_topic) else {
+            return;
+        };
+        let Some(meta) = g.mailbox_legacy.as_mut() else {
+            return;
+        };
+        let w = meta.acked_version.min(version.saturating_sub(1));
+        if w == meta.acked_version {
+            return;
+        }
+        meta.acked_version = w;
+        let db = g.db.clone();
+        if let Err(e) = shadow::set_mailbox_acked_version(&db, w).await {
+            tracing::warn!("failed to persist legacy mailbox watermark: {e}");
+        }
+    }
+
+    /// Fast-path append: seal `changeset` and send it to every reachable
+    /// mailbox host. Called from `handle_local_changeset` alongside the peer
+    /// fan-out (in parallel — the fan-out never waits on a host round-trip).
+    /// Hosts that are not reachable get their watermark rewound below the
+    /// version so their next startup heal covers it.
     ///
     /// With the #107 dial configured and at least one eligible peer
     /// connected, the append is instead *deferred*: the version enters the
@@ -426,25 +699,54 @@ impl EngineRunner {
         if !self.config.mailbox_enabled {
             return;
         }
+        if self
+            .groups
+            .get(effective_topic)
+            .is_none_or(|g| g.group_key.is_none())
+        {
+            // No passphrase → no key to seal with → no mailbox for this group.
+            return;
+        }
+        let active = self.mailbox_active_hosts();
+        for host in &active {
+            self.ensure_mailbox_host(effective_topic, *host);
+        }
         let dial = self.config.mailbox_append_after;
         let has_eligible_peers =
             dial.is_some() && !self.eligible_push_peers(effective_topic).is_empty();
+        let version = changeset.db_version;
         let Some(g) = self.groups.get_mut(effective_topic) else {
             return;
         };
-        // No passphrase → no key to seal with → no mailbox for this group.
-        if g.group_key.is_none() {
-            return;
+        if !g.mailbox_hosts_loaded {
+            g.mailbox_unloaded_min_write = Some(
+                g.mailbox_unloaded_min_write
+                    .map_or(version, |v| v.min(version)),
+            );
         }
-        let version = changeset.db_version;
-        g.mailbox_unacked.insert(version);
-
-        // Restore the W < min(unacked) invariant BEFORE anything can build a
-        // heal delta: local versions come from the connection-side write
-        // counter and can sit below stamps the remote-apply path already
-        // produced, so this new version may be at or below the current W.
-        let w = g.mailbox_acked_version;
-        self.set_mailbox_watermark(effective_topic, w).await;
+        // Restore the W < min(unacked) invariant on EVERY host BEFORE
+        // anything can build a heal delta: local versions come from the
+        // connection-side write counter and can sit below stamps the
+        // remote-apply path already produced, so this new version may be at
+        // or below a host's current W. Reachable hosts track the version as
+        // unacked; unreachable ones are deactivated and only rewound.
+        let mut rewinds: Vec<(PeerId, u64)> = Vec::new();
+        for (pid, h) in g.mailbox_hosts.iter_mut() {
+            if active.contains(pid) {
+                h.unacked.insert(version);
+                rewinds.push((*pid, h.acked_version));
+            } else {
+                if h.startup_healed || !h.unacked.is_empty() {
+                    h.deactivate();
+                }
+                rewinds.push((*pid, h.acked_version.min(version.saturating_sub(1))));
+            }
+        }
+        for (host, candidate) in rewinds {
+            self.set_mailbox_watermark(effective_topic, host, candidate)
+                .await;
+        }
+        self.rewind_legacy_watermark(effective_topic, version).await;
 
         if let Some(delay) = dial
             && has_eligible_peers
@@ -464,35 +766,41 @@ impl EngineRunner {
         self.append_to_mailbox_now(effective_topic, changeset).await;
     }
 
-    /// The unconditional send half of the append path: seal and dispatch one
-    /// changeset to the relay's mailbox. The version is expected to already
-    /// be in `mailbox_unacked` (inserted by `maybe_append_to_mailbox`, which
-    /// is the only writer of that set for the fast path); re-dispatch after
-    /// a dial-window expiry goes through here too.
+    /// The unconditional send half of the append path: seal one changeset
+    /// and send it to every reachable host still missing it (the version is
+    /// in that host's unacked set). Re-dispatch after a dial-window expiry
+    /// goes through here too.
     pub(super) async fn append_to_mailbox_now(
         &mut self,
         effective_topic: &str,
         changeset: &SyncChangeset,
     ) {
-        let relay_peer = self.mailbox_relay_peer();
-        let Some(g) = self.groups.get_mut(effective_topic) else {
+        let active = self.mailbox_active_hosts();
+        let Some(g) = self.groups.get(effective_topic) else {
             return;
         };
         let Some(ref gk) = g.group_key else {
             return;
         };
         let version = changeset.db_version;
-        let mailbox_key = gk.mailbox_key();
-        let topic_name = g.topic_name.clone();
-
-        let Some(relay_peer) = relay_peer else {
+        let targets: Vec<PeerId> = active
+            .into_iter()
+            .filter(|h| {
+                g.mailbox_hosts
+                    .get(h)
+                    .is_some_and(|s| !s.refused && s.unacked.contains(&version))
+            })
+            .collect();
+        if targets.is_empty() {
             tracing::debug!(
                 topic = %short_topic(effective_topic),
                 version,
-                "mailbox append deferred: no relay connection (healing will cover)"
+                "mailbox append deferred: no reachable host (healing will cover)"
             );
             return;
-        };
+        }
+        let mailbox_key = gk.mailbox_key();
+        let topic_name = g.topic_name.clone();
 
         let Ok(plaintext) = serde_json::to_vec(changeset) else {
             return;
@@ -504,29 +812,35 @@ impl EngineRunner {
                 return;
             }
         };
-        let request = MailboxRequest::Append {
-            topic: topic_name,
-            nonce: b64::encode(&sealed.nonce),
-            ciphertext: b64::encode(&sealed.ciphertext),
-        };
-        let request_id = self
-            .swarm
-            .behaviour_mut()
-            .mailbox
-            .send_request(&relay_peer, request);
-        tracing::debug!(
-            topic = %short_topic(effective_topic),
-            version,
-            ?request_id,
-            "mailbox append sent"
-        );
-        self.pending_mailbox_appends.insert(
-            request_id,
-            MailboxAppendCtx {
-                effective_topic: effective_topic.to_string(),
-                version: Some(version),
-            },
-        );
+        let nonce = b64::encode(&sealed.nonce);
+        let ciphertext = b64::encode(&sealed.ciphertext);
+        for host in targets {
+            let request = MailboxRequest::Append {
+                topic: topic_name.clone(),
+                nonce: nonce.clone(),
+                ciphertext: ciphertext.clone(),
+            };
+            let request_id = self
+                .swarm
+                .behaviour_mut()
+                .mailbox
+                .send_request(&host, request);
+            tracing::debug!(
+                topic = %short_topic(effective_topic),
+                version,
+                %host,
+                ?request_id,
+                "mailbox append sent"
+            );
+            self.pending_mailbox_appends.insert(
+                request_id,
+                MailboxAppendCtx {
+                    effective_topic: effective_topic.to_string(),
+                    host,
+                    version: Some(version),
+                },
+            );
+        }
     }
 
     /// Full peer-ack coverage arrived for one of this group's local writes
@@ -539,7 +853,7 @@ impl EngineRunner {
         let Some(g) = self.groups.get_mut(effective_topic) else {
             return;
         };
-        if settle_covered(&mut g.mailbox_unacked, &mut g.mailbox_deferred, version) {
+        if settle_covered(&mut g.mailbox_hosts, &mut g.mailbox_deferred, version) {
             self.diagnostics
                 .mailbox_appends_skipped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -551,8 +865,9 @@ impl EngineRunner {
         }
     }
 
-    /// Start a drain for every group. Called on relay reservation accepted
-    /// and on resume/push-wake.
+    /// Start a drain for every group on every reachable host. Called on
+    /// relay reservation accepted, on a host peer appearing, and on
+    /// resume/push-wake.
     pub(super) fn start_mailbox_drains_all(&mut self) {
         let topics: Vec<String> = self.groups.keys().cloned().collect();
         for topic in topics {
@@ -560,17 +875,21 @@ impl EngineRunner {
         }
     }
 
-    /// Issue the first fetch of a drain session for one group. No-op when a
-    /// drain is already in flight (reservation-accepted and push-wake can
-    /// land together — duplicate concurrent drains would double-apply and
-    /// double-write the cursor for nothing).
+    /// Start a drain of one group on every reachable host.
     pub(super) fn start_mailbox_drain(&mut self, effective_topic: &str) {
-        if !self.config.mailbox_enabled {
+        for host in self.mailbox_active_hosts() {
+            self.start_host_drain(effective_topic, host);
+        }
+    }
+
+    /// Issue the first fetch of a drain session for one group on one host.
+    /// No-op when a drain is already in flight there (reservation-accepted
+    /// and push-wake can land together — duplicate concurrent drains would
+    /// double-apply and double-write the cursor for nothing).
+    fn start_host_drain(&mut self, effective_topic: &str, host: PeerId) {
+        if !self.config.mailbox_enabled || !self.ensure_mailbox_host(effective_topic, host) {
             return;
         }
-        let Some(relay_peer) = self.mailbox_relay_peer() else {
-            return;
-        };
         let Some(g) = self.groups.get_mut(effective_topic) else {
             return;
         };
@@ -587,20 +906,28 @@ impl EngineRunner {
             );
             return;
         }
-        if g.group_key.is_none() || g.mailbox_drain_in_flight {
+        if g.group_key.is_none() {
             return;
         }
-        g.mailbox_drain_in_flight = true;
-        g.mailbox_drain_applied = 0;
-        let after_seq = g.mailbox_cursor;
+        let topic_name = g.topic_name.clone();
+        let Some(h) = g.mailbox_hosts.get_mut(&host) else {
+            return;
+        };
+        if h.drain_in_flight || h.refused {
+            return;
+        }
+        h.drain_in_flight = true;
+        h.drain_applied = 0;
+        let after_seq = h.cursor;
         let request = MailboxRequest::Fetch {
-            topic: g.topic_name.clone(),
+            topic: topic_name,
             after_seq,
             max_entries: DRAIN_PAGE_MAX_ENTRIES,
             max_bytes: DRAIN_PAGE_MAX_BYTES,
         };
         tracing::debug!(
             topic = %short_topic(effective_topic),
+            %host,
             after_seq,
             "mailbox drain: fetching"
         );
@@ -608,16 +935,16 @@ impl EngineRunner {
             .swarm
             .behaviour_mut()
             .mailbox
-            .send_request(&relay_peer, request);
+            .send_request(&host, request);
         self.pending_mailbox_fetches
-            .insert(request_id, (effective_topic.to_string(), after_seq));
+            .insert(request_id, (effective_topic.to_string(), host, after_seq));
     }
 
-    /// Sync-context variant for the reservation-accepted handler (which
-    /// cannot await): kick heals only; the freshness advance waits for the
-    /// next maintenance tick.
+    /// Sync-context variant for the reservation-accepted / host-identified
+    /// handlers (which cannot await): kick heals only; the freshness advance
+    /// waits for the next maintenance tick.
     pub(super) fn start_mailbox_heals_all(&mut self) {
-        if !self.config.mailbox_enabled || self.mailbox_relay_peer().is_none() {
+        if self.mailbox_active_hosts().is_empty() {
             return;
         }
         let topics: Vec<String> = self.groups.keys().cloned().collect();
@@ -626,15 +953,69 @@ impl EngineRunner {
         }
     }
 
-    /// Kick the healing path for every group that needs it, and advance idle
-    /// groups' watermark freshness. Cheap no-op in the steady state; called
-    /// from the periodic redeliver tick and after drains complete.
+    /// A mailbox host became unreachable (relay or peer connection gone):
+    /// requests on the dead connection never resolve, so drop them and
+    /// deactivate the host's state in every group (the healing path covers
+    /// its backlog after it comes back).
+    pub(super) fn mailbox_host_lost(&mut self, host: PeerId) {
+        self.pending_mailbox_appends
+            .retain(|_, ctx| ctx.host != host);
+        self.pending_mailbox_fetches
+            .retain(|_, (_, h, _)| *h != host);
+        for g in self.groups.values_mut() {
+            if let Some(h) = g.mailbox_hosts.get_mut(&host) {
+                h.deactivate();
+                h.refused = false;
+            }
+        }
+    }
+
+    /// Identify said `peer` hosts the mailbox. New hosts get a drain and a
+    /// heal for every group right away.
+    pub(super) fn on_mailbox_peer_host_identified(&mut self, peer: PeerId) {
+        if !self.config.mailbox_enabled || !self.mailbox_peer_hosts.insert(peer) {
+            return;
+        }
+        tracing::info!(%peer, "mailbox host peer connected; draining and healing to it");
+        self.start_mailbox_drains_all();
+        self.start_mailbox_heals_all();
+    }
+
+    /// Kick the healing path for every group and host that needs it, and
+    /// advance idle hosts' watermark freshness. Cheap no-op in the steady
+    /// state; called from the periodic redeliver tick and after drains
+    /// complete. Also runs the host role's upkeep.
     pub(super) async fn mailbox_maintenance_tick(&mut self) {
-        if !self.config.mailbox_enabled || self.mailbox_relay_peer().is_none() {
+        if let Some(h) = self.mailbox_host.as_mut() {
+            h.maintenance();
+        }
+        if !self.config.mailbox_enabled {
+            return;
+        }
+        // Rows created on sync paths reach the disk here at the latest.
+        let pending: Vec<(String, PeerId)> = self
+            .groups
+            .iter()
+            .flat_map(|(t, g)| {
+                g.mailbox_hosts
+                    .iter()
+                    .filter(|(_, h)| h.persist_pending)
+                    .map(|(p, _)| (t.clone(), *p))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (topic, host) in pending {
+            self.persist_mailbox_host_if_pending(&topic, host).await;
+        }
+        let active = self.mailbox_active_hosts();
+        if active.is_empty() {
             return;
         }
         let topics: Vec<String> = self.groups.keys().cloned().collect();
         for topic in topics {
+            for host in &active {
+                self.ensure_mailbox_host(&topic, *host);
+            }
             // #107 dial: expire dial windows first, so an un-acked deferred
             // version becomes a real append on this same tick rather than
             // being mistaken for heal backlog below.
@@ -647,9 +1028,9 @@ impl EngineRunner {
                     } else {
                         // Changeset already evicted from pending_pushes
                         // (MAX_PENDING_PUSHES overflow). The version is
-                        // still in mailbox_unacked, so the heal below now
-                        // sees it (no longer deferred) and covers it from
-                        // the shadow tables.
+                        // still unacked, so the heal below now sees it (no
+                        // longer deferred) and covers it from the shadow
+                        // tables.
                         tracing::debug!(
                             topic = %short_topic(&topic),
                             version,
@@ -666,72 +1047,95 @@ impl EngineRunner {
             // current stamp is covered (local writes acked; remote-origin
             // stamps are the origin peer's job) — advancing W keeps future
             // heal deltas small. Gated on the startup heal having run:
-            // before it, W's lag is exactly what covers a previous session's
-            // stranded writes.
-            let advance = self.groups.get(&topic).and_then(|g| {
-                let idle = g.mailbox_startup_healed
-                    && g.mailbox_heal.is_none()
-                    && g.mailbox_unacked.is_empty()
-                    && !self
-                        .pending_mailbox_appends
-                        .values()
-                        .any(|ctx| ctx.effective_topic == topic);
-                if !idle || g.group_key.is_none() {
-                    return None;
+            // before it, W's lag is exactly what covers stranded writes.
+            for host in &active {
+                let advance = self.groups.get(&topic).and_then(|g| {
+                    let h = g.mailbox_hosts.get(host)?;
+                    let idle = h.startup_healed
+                        && h.heal.is_none()
+                        && h.unacked.is_empty()
+                        && !self
+                            .pending_mailbox_appends
+                            .values()
+                            .any(|ctx| ctx.effective_topic == topic && ctx.host == *host);
+                    if !idle || g.group_key.is_none() {
+                        return None;
+                    }
+                    let current = g
+                        .db_version_cache
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .max(g.local_db_version);
+                    (current > h.acked_version).then_some(current)
+                });
+                if let Some(current) = advance {
+                    self.set_mailbox_watermark(&topic, *host, current).await;
                 }
-                let current = g
-                    .db_version_cache
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .max(g.local_db_version);
-                (current > g.mailbox_acked_version).then_some(current)
-            });
-            if let Some(current) = advance {
-                self.set_mailbox_watermark(&topic, current).await;
             }
         }
     }
 
-    /// Spawn a healing-delta build for one group if it needs one: either the
-    /// one-shot startup heal (covers a previous session's stranded writes)
-    /// or unacked versions with no append in flight (relay outage / failed
-    /// appends).
+    /// Spawn healing-delta builds for one group on every reachable host
+    /// that needs one.
     fn maybe_heal_mailbox(&mut self, effective_topic: &str) {
+        for host in self.mailbox_active_hosts() {
+            if self.ensure_mailbox_host(effective_topic, host) {
+                self.maybe_heal_host(effective_topic, host);
+            }
+        }
+    }
+
+    /// Spawn a healing-delta build for one group and host if it needs one:
+    /// either the one-shot startup heal (covers whatever the host missed
+    /// while unreachable, or a previous session's stranded writes) or
+    /// unacked versions with no append in flight (failed appends).
+    fn maybe_heal_host(&mut self, effective_topic: &str, host: PeerId) {
         let has_outstanding = self
             .pending_mailbox_appends
             .values()
-            .any(|ctx| ctx.effective_topic == effective_topic);
+            .any(|ctx| ctx.effective_topic == effective_topic && ctx.host == host);
         let Some(g) = self.groups.get_mut(effective_topic) else {
             return;
         };
-        if g.group_key.is_none()
-            || !g.registry_is_ready
-            || has_outstanding
-            || g.mailbox_heal.is_some()
-        {
+        if g.group_key.is_none() || !g.registry_is_ready || has_outstanding {
             return;
         }
-        let watermark = g.mailbox_acked_version;
         let current = g
             .db_version_cache
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(g.local_db_version);
-        let needs_startup_heal = !g.mailbox_startup_healed && current > watermark;
+        let Some(h) = g.mailbox_hosts.get_mut(&host) else {
+            return;
+        };
+        if h.heal.is_some() || h.refused {
+            return;
+        }
+        let watermark = h.acked_version;
+        let needs_startup_heal = !h.startup_healed && current > watermark;
         // #107 dial: versions inside their dial window are waiting on acks,
         // not stranded — healing them would re-append every deferred write
         // seconds after it happened and defeat the dial.
-        let needs_unacked_heal = heal_needed(&g.mailbox_unacked, &g.mailbox_deferred);
+        let needs_unacked_heal = heal_needed(&h.unacked, &g.mailbox_deferred);
         if !needs_startup_heal && !needs_unacked_heal {
             // Nothing could be stranded: mark the startup pass done so the
             // freshness advance may engage.
-            g.mailbox_startup_healed = true;
+            h.startup_healed = true;
             return;
         }
 
-        let covers: Vec<u64> = g.mailbox_unacked.iter().copied().collect();
+        let covers: Vec<u64> = h.unacked.iter().copied().collect();
+        // Reserve the heal slot before spawning so a second tick can't spawn
+        // a duplicate build while this one is reading the shadow tables.
+        h.heal = Some(MailboxHeal {
+            to: current,
+            remaining: 0,
+            covers: covers.clone(),
+        });
         // A heal delta is built from get_changes_since(W), so its data spans
         // every unacked version INCLUDING any still-deferred ones (they sit
         // above W by the invariant). Fold them in: clear their windows so a
         // later expiry can't double-append what this delta already carries.
+        // (Other hosts still hold them as unacked, non-deferred now, so
+        // their own heals cover them.)
         g.mailbox_deferred.retain(|v, _| !covers.contains(v));
         let db = g.db.clone();
         let registry = g.registry.clone();
@@ -740,13 +1144,6 @@ impl EngineRunner {
         let topic_name = g.topic_name.clone();
         let mailbox_key = g.group_key.as_ref().map(|gk| gk.mailbox_key());
         let tx = self.mailbox_task_tx.clone();
-        // Reserve the heal slot before spawning so a second tick can't spawn
-        // a duplicate build while this one is reading the shadow tables.
-        g.mailbox_heal = Some(MailboxHeal {
-            to: current,
-            remaining: 0,
-            covers: covers.clone(),
-        });
 
         tokio::spawn(async move {
             let Some(mailbox_key) = mailbox_key else {
@@ -760,6 +1157,7 @@ impl EngineRunner {
                     let _ = tx
                         .send(MailboxTaskMsg::HealReady {
                             effective_topic: topic,
+                            host,
                             from: watermark,
                             to: current,
                             covers,
@@ -773,6 +1171,7 @@ impl EngineRunner {
                 let _ = tx
                     .send(MailboxTaskMsg::HealEmpty {
                         effective_topic: topic,
+                        host,
                         to: current,
                         covers,
                     })
@@ -781,7 +1180,7 @@ impl EngineRunner {
             }
 
             // Greedy-chunk by serialized size so no single entry exceeds the
-            // relay's per-entry cap — but never split one row's cells across
+            // host's per-entry cap — but never split one row's cells across
             // chunks (`chunk_rowwise`): each sealed entry is applied
             // independently, and a partial NEW row in one entry loses its
             // insert notification to the split-insert window (#103).
@@ -814,6 +1213,7 @@ impl EngineRunner {
             let _ = tx
                 .send(MailboxTaskMsg::HealReady {
                     effective_topic: topic,
+                    host,
                     from: watermark,
                     to: current,
                     covers,
@@ -824,18 +1224,28 @@ impl EngineRunner {
     }
 
     /// A fully-acked healing delta: everything in its coverage snapshot is
-    /// durably at the relay. Versions dispatched after the build stay
+    /// durably at the host. Versions dispatched after the build stay
     /// unacked (they are not in the delta) and keep W rewound via the
     /// invariant.
-    async fn complete_mailbox_heal(&mut self, effective_topic: &str, to: u64, covers: &[u64]) {
-        if let Some(g) = self.groups.get_mut(effective_topic) {
+    async fn complete_mailbox_heal(
+        &mut self,
+        effective_topic: &str,
+        host: PeerId,
+        to: u64,
+        covers: &[u64],
+    ) {
+        if let Some(h) = self
+            .groups
+            .get_mut(effective_topic)
+            .and_then(|g| g.mailbox_hosts.get_mut(&host))
+        {
             for v in covers {
-                g.mailbox_unacked.remove(v);
+                h.unacked.remove(v);
             }
-            g.mailbox_heal = None;
-            g.mailbox_startup_healed = true;
+            h.heal = None;
+            h.startup_healed = true;
         }
-        self.set_mailbox_watermark(effective_topic, to).await;
+        self.set_mailbox_watermark(effective_topic, host, to).await;
     }
 
     /// Handle a mailbox request-response event from the swarm.
@@ -854,22 +1264,36 @@ impl EngineRunner {
             } => {
                 if let Some(ctx) = self.pending_mailbox_appends.remove(&request_id) {
                     self.handle_append_response(ctx, response).await;
-                } else if let Some((topic, after_seq)) =
+                } else if let Some((topic, host, after_seq)) =
                     self.pending_mailbox_fetches.remove(&request_id)
                 {
-                    self.handle_fetch_response(&topic, after_seq, response)
+                    self.handle_fetch_response(&topic, host, after_seq, response)
                         .await;
                 }
             }
             request_response::Event::Message {
-                message: request_response::Message::Request { .. },
+                message:
+                    request_response::Message::Request {
+                        request, channel, ..
+                    },
                 peer,
-                ..
+                connection_id,
             } => {
-                // Only the relay serves the mailbox; a peer sending us a
-                // mailbox request is confused or hostile. Drop it (the
-                // channel closes unanswered).
-                tracing::debug!("ignoring inbound mailbox request from {peer}");
+                let groups = &self.groups;
+                match self.mailbox_host.as_mut() {
+                    // Host role: admit (rate gate, own-group check) and hand
+                    // the store work to the host's workers; the response
+                    // comes back on `mailbox_host_rx`.
+                    Some(host) => host.handle_request(peer, connection_id, request, channel, |t| {
+                        groups
+                            .values()
+                            .find(|g| g.topic_name == t)
+                            .and_then(|g| g.group_key.as_ref().map(|k| k.mailbox_key()))
+                    }),
+                    // Not a host: drop it (the channel closes unanswered),
+                    // as every client always has.
+                    None => tracing::debug!("ignoring inbound mailbox request from {peer}"),
+                }
             }
             request_response::Event::OutboundFailure {
                 request_id, error, ..
@@ -877,25 +1301,36 @@ impl EngineRunner {
                 if let Some(ctx) = self.pending_mailbox_appends.remove(&request_id) {
                     tracing::debug!(
                         topic = %short_topic(&ctx.effective_topic),
+                        host = %ctx.host,
                         version = ctx.version,
                         "mailbox append failed: {error} (healing will cover)"
                     );
-                    // Fast path: the version stays in `mailbox_unacked`.
+                    // Fast path: the version stays in the host's unacked set.
                     // Heal chunk: abandon the whole batch; the covers stay
                     // unacked and a later heal retries. Sibling-chunk acks
-                    // find their ctx gone and are ignored.
+                    // find their batch gone and are ignored.
                     if ctx.version.is_none()
-                        && let Some(g) = self.groups.get_mut(&ctx.effective_topic)
+                        && let Some(h) = self
+                            .groups
+                            .get_mut(&ctx.effective_topic)
+                            .and_then(|g| g.mailbox_hosts.get_mut(&ctx.host))
                     {
-                        g.mailbox_heal = None;
+                        h.heal = None;
                     }
-                } else if let Some((topic, _)) = self.pending_mailbox_fetches.remove(&request_id) {
+                } else if let Some((topic, host, _)) =
+                    self.pending_mailbox_fetches.remove(&request_id)
+                {
                     tracing::debug!(
                         topic = %short_topic(&topic),
+                        %host,
                         "mailbox fetch failed: {error}"
                     );
-                    if let Some(g) = self.groups.get_mut(&topic) {
-                        g.mailbox_drain_in_flight = false;
+                    if let Some(h) = self
+                        .groups
+                        .get_mut(&topic)
+                        .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                    {
+                        h.drain_in_flight = false;
                     }
                 }
             }
@@ -904,36 +1339,37 @@ impl EngineRunner {
     }
 
     async fn handle_append_response(&mut self, ctx: MailboxAppendCtx, response: MailboxResponse) {
+        let host = ctx.host;
         match response {
             MailboxResponse::Appended { seq, epoch: _ } => {
                 tracing::debug!(
                     topic = %short_topic(&ctx.effective_topic),
+                    %host,
                     seq,
                     version = ctx.version,
                     "mailbox append acked"
                 );
+                let active = self.mailbox_active_hosts().contains(&host);
                 match ctx.version {
                     // Fast path: this exact local version is durable now.
                     Some(version) => {
-                        let advance = if let Some(g) = self.groups.get_mut(&ctx.effective_topic) {
-                            g.mailbox_unacked.remove(&version);
+                        let advance = self.groups.get_mut(&ctx.effective_topic).and_then(|g| {
+                            let current = g
+                                .db_version_cache
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                .max(g.local_db_version);
+                            let h = g.mailbox_hosts.get_mut(&host)?;
+                            h.unacked.remove(&version);
                             // With nothing outstanding, everything up to the
                             // current stamp is covered (see the maintenance
                             // tick for why this is sound only after the
-                            // startup heal).
-                            (g.mailbox_startup_healed
-                                && g.mailbox_unacked.is_empty()
-                                && g.mailbox_heal.is_none())
-                            .then(|| {
-                                g.db_version_cache
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                    .max(g.local_db_version)
-                            })
-                        } else {
-                            None
-                        };
+                            // startup heal). A host that is no longer
+                            // reachable missed later writes: never advance it.
+                            (active && h.startup_healed && h.unacked.is_empty() && h.heal.is_none())
+                                .then_some(current)
+                        });
                         if let Some(current) = advance {
-                            self.set_mailbox_watermark(&ctx.effective_topic, current)
+                            self.set_mailbox_watermark(&ctx.effective_topic, host, current)
                                 .await;
                         }
                     }
@@ -942,7 +1378,8 @@ impl EngineRunner {
                         let done = match self
                             .groups
                             .get_mut(&ctx.effective_topic)
-                            .and_then(|g| g.mailbox_heal.as_mut())
+                            .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                            .and_then(|h| h.heal.as_mut())
                         {
                             Some(heal) => {
                                 heal.remaining = heal.remaining.saturating_sub(1);
@@ -953,7 +1390,7 @@ impl EngineRunner {
                             None => None,
                         };
                         if let Some((to, covers)) = done {
-                            self.complete_mailbox_heal(&ctx.effective_topic, to, &covers)
+                            self.complete_mailbox_heal(&ctx.effective_topic, host, to, &covers)
                                 .await;
                         }
                     }
@@ -962,16 +1399,24 @@ impl EngineRunner {
             MailboxResponse::Error { kind, message } => {
                 tracing::warn!(
                     topic = %short_topic(&ctx.effective_topic),
+                    %host,
                     ?kind,
                     "mailbox append rejected: {message}"
                 );
                 // Fast path: version stays unacked; healing retries later
                 // (rate limits and quota rejections are exactly the cases
                 // where backing off to the periodic tick is right).
-                if ctx.version.is_none()
-                    && let Some(g) = self.groups.get_mut(&ctx.effective_topic)
+                if let Some(h) = self
+                    .groups
+                    .get_mut(&ctx.effective_topic)
+                    .and_then(|g| g.mailbox_hosts.get_mut(&host))
                 {
-                    g.mailbox_heal = None;
+                    if ctx.version.is_none() {
+                        h.heal = None;
+                    }
+                    if kind == MailboxErrorKind::Disabled {
+                        h.refused = true;
+                    }
                 }
             }
             other => {
@@ -983,9 +1428,11 @@ impl EngineRunner {
     async fn handle_fetch_response(
         &mut self,
         effective_topic: &str,
+        host: PeerId,
         after_seq: u64,
         response: MailboxResponse,
     ) {
+        let mirror = self.mailbox_relay_peer() == Some(host);
         let entries = match response {
             MailboxResponse::Entries {
                 entries,
@@ -997,7 +1444,8 @@ impl EngineRunner {
                 let stored_epoch = self
                     .groups
                     .get(effective_topic)
-                    .and_then(|g| g.mailbox_epoch);
+                    .and_then(|g| g.mailbox_hosts.get(&host))
+                    .and_then(|h| h.epoch);
                 if fetch_gap_detected(
                     after_seq,
                     stored_epoch,
@@ -1007,10 +1455,11 @@ impl EngineRunner {
                 ) {
                     tracing::warn!(
                         topic = %short_topic(effective_topic),
+                        %host,
                         after_seq,
                         first_retained_seq,
                         latest_seq,
-                        "mailbox gap detected (entries aged out or relay log reset) — falling back to full reconcile"
+                        "mailbox gap detected (entries aged out or host log reset) — falling back to full reconcile"
                     );
                     self.diagnostics
                         .mailbox_gap_fallbacks
@@ -1021,26 +1470,33 @@ impl EngineRunner {
                     // recovers the lost middle.
                     let new_cursor = first_retained_seq.saturating_sub(1);
                     if let Some(g) = self.groups.get_mut(effective_topic) {
-                        g.mailbox_cursor = new_cursor;
-                        g.mailbox_epoch = Some(epoch);
-                    }
-                    if let Some(g) = self.groups.get(effective_topic) {
+                        if let Some(h) = g.mailbox_hosts.get_mut(&host) {
+                            h.cursor = new_cursor;
+                            h.epoch = Some(epoch);
+                        }
                         let db = g.db.clone();
-                        if let Err(e) = shadow::set_mailbox_cursor(&db, new_cursor, epoch).await {
+                        let sink = CursorSink {
+                            host: &host.to_string(),
+                            mirror_legacy: mirror,
+                        };
+                        if let Err(e) = persist_cursor(&db, &sink, new_cursor, epoch).await {
                             tracing::warn!("failed to persist mailbox cursor: {e}");
                         }
                     }
                     self.trigger_group_reconcile(effective_topic).await;
                 } else if stored_epoch.is_none()
-                    && let Some(g) = self.groups.get_mut(effective_topic)
+                    && let Some(h) = self
+                        .groups
+                        .get_mut(effective_topic)
+                        .and_then(|g| g.mailbox_hosts.get_mut(&host))
                 {
                     // First-ever drain: adopt the epoch (persisted with the
                     // cursor once the page applies).
-                    g.mailbox_epoch = Some(epoch);
+                    h.epoch = Some(epoch);
                 }
 
                 if entries.is_empty() {
-                    self.finish_mailbox_drain(effective_topic).await;
+                    self.finish_mailbox_drain(effective_topic, host).await;
                     return;
                 }
                 (entries, epoch, truncated)
@@ -1048,18 +1504,30 @@ impl EngineRunner {
             MailboxResponse::Error { kind, message } => {
                 tracing::debug!(
                     topic = %short_topic(effective_topic),
+                    %host,
                     ?kind,
                     "mailbox fetch rejected: {message}"
                 );
-                if let Some(g) = self.groups.get_mut(effective_topic) {
-                    g.mailbox_drain_in_flight = false;
+                if let Some(h) = self
+                    .groups
+                    .get_mut(effective_topic)
+                    .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                {
+                    h.drain_in_flight = false;
+                    if kind == MailboxErrorKind::Disabled {
+                        h.refused = true;
+                    }
                 }
                 return;
             }
             other => {
                 tracing::debug!("unexpected mailbox fetch response: {other:?}");
-                if let Some(g) = self.groups.get_mut(effective_topic) {
-                    g.mailbox_drain_in_flight = false;
+                if let Some(h) = self
+                    .groups
+                    .get_mut(effective_topic)
+                    .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                {
+                    h.drain_in_flight = false;
                 }
                 return;
             }
@@ -1087,6 +1555,7 @@ impl EngineRunner {
         let tx = self.mailbox_task_tx.clone();
 
         tokio::spawn(async move {
+            let host_key = host.to_string();
             let outcome = apply_drain_page(
                 &db,
                 &change_tx,
@@ -1099,11 +1568,16 @@ impl EngineRunner {
                 local_site,
                 &entries,
                 epoch,
+                &CursorSink {
+                    host: &host_key,
+                    mirror_legacy: mirror,
+                },
             )
             .await;
             let _ = tx
                 .send(MailboxTaskMsg::DrainPageDone {
                     effective_topic: topic,
+                    host,
                     last_seq: outcome.last_seq,
                     epoch,
                     applied: outcome.applied,
@@ -1120,6 +1594,7 @@ impl EngineRunner {
         match msg {
             MailboxTaskMsg::DrainPageDone {
                 effective_topic,
+                host,
                 last_seq,
                 epoch,
                 applied,
@@ -1127,82 +1602,93 @@ impl EngineRunner {
                 tampered,
                 apply_failed,
             } => {
-                if let Some(g) = self.groups.get_mut(&effective_topic) {
-                    g.mailbox_cursor = g.mailbox_cursor.max(last_seq);
-                    g.mailbox_epoch = Some(epoch);
-                    g.mailbox_drain_applied += applied;
+                if let Some(h) = self
+                    .groups
+                    .get_mut(&effective_topic)
+                    .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                {
+                    h.cursor = h.cursor.max(last_seq);
+                    h.epoch = Some(epoch);
+                    h.drain_applied += applied;
                 }
                 if tampered {
                     self.trigger_group_reconcile(&effective_topic).await;
                 }
-                if apply_failed {
-                    // Leave the session; the next wake retries from the
-                    // persisted cursor.
-                    if let Some(g) = self.groups.get_mut(&effective_topic) {
-                        g.mailbox_drain_in_flight = false;
+                let next = self.groups.get(&effective_topic).and_then(|g| {
+                    g.mailbox_hosts
+                        .get(&host)
+                        .map(|h| (g.topic_name.clone(), h.cursor))
+                });
+                if apply_failed || !truncated {
+                    if apply_failed {
+                        // Leave the session; the next wake retries from the
+                        // persisted cursor.
+                        if let Some(h) = self
+                            .groups
+                            .get_mut(&effective_topic)
+                            .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                        {
+                            h.drain_in_flight = false;
+                        }
+                    } else {
+                        self.finish_mailbox_drain(&effective_topic, host).await;
                     }
                     return;
                 }
-                if truncated {
-                    // Next page. Re-arm the fetch from the advanced cursor.
-                    let next = self
-                        .groups
-                        .get(&effective_topic)
-                        .map(|g| (g.topic_name.clone(), g.mailbox_cursor));
-                    if let (Some((topic_name, after_seq)), Some(relay_peer)) =
-                        (next, self.mailbox_relay_peer())
-                    {
-                        let request = MailboxRequest::Fetch {
-                            topic: topic_name,
-                            after_seq,
-                            max_entries: DRAIN_PAGE_MAX_ENTRIES,
-                            max_bytes: DRAIN_PAGE_MAX_BYTES,
-                        };
-                        let request_id = self
-                            .swarm
-                            .behaviour_mut()
-                            .mailbox
-                            .send_request(&relay_peer, request);
-                        self.pending_mailbox_fetches
-                            .insert(request_id, (effective_topic, after_seq));
-                    } else if let Some(g) = self.groups.get_mut(&effective_topic) {
-                        g.mailbox_drain_in_flight = false;
-                    }
-                } else {
-                    self.finish_mailbox_drain(&effective_topic).await;
+                // Next page. Re-arm the fetch from the advanced cursor.
+                let reachable = self.mailbox_active_hosts().contains(&host);
+                if let (Some((topic_name, after_seq)), true) = (next, reachable) {
+                    let request = MailboxRequest::Fetch {
+                        topic: topic_name,
+                        after_seq,
+                        max_entries: DRAIN_PAGE_MAX_ENTRIES,
+                        max_bytes: DRAIN_PAGE_MAX_BYTES,
+                    };
+                    let request_id = self
+                        .swarm
+                        .behaviour_mut()
+                        .mailbox
+                        .send_request(&host, request);
+                    self.pending_mailbox_fetches
+                        .insert(request_id, (effective_topic, host, after_seq));
+                } else if let Some(h) = self
+                    .groups
+                    .get_mut(&effective_topic)
+                    .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                {
+                    h.drain_in_flight = false;
                 }
             }
             MailboxTaskMsg::HealReady {
                 effective_topic,
+                host,
                 from,
                 to,
                 covers,
                 parts,
             } => {
-                if parts.is_empty() {
-                    // Build/seal failure — abandon, retry on a later tick.
-                    if let Some(g) = self.groups.get_mut(&effective_topic) {
-                        g.mailbox_heal = None;
-                    }
-                    return;
-                }
-                let (Some(relay_peer), Some(g)) = (
-                    self.mailbox_relay_peer(),
-                    self.groups.get_mut(&effective_topic),
-                ) else {
-                    if let Some(g) = self.groups.get_mut(&effective_topic) {
-                        g.mailbox_heal = None;
-                    }
+                let reachable = self.mailbox_active_hosts().contains(&host);
+                let Some(g) = self.groups.get_mut(&effective_topic) else {
                     return;
                 };
-                g.mailbox_heal = Some(MailboxHeal {
+                let topic_name = g.topic_name.clone();
+                let Some(h) = g.mailbox_hosts.get_mut(&host) else {
+                    return;
+                };
+                if parts.is_empty() || !reachable {
+                    // Build/seal failure or host gone — abandon, retry on a
+                    // later tick.
+                    h.heal = None;
+                    return;
+                }
+                h.heal = Some(MailboxHeal {
                     to,
                     remaining: parts.len(),
                     covers,
                 });
-                let topic_name = g.topic_name.clone();
                 tracing::info!(
                     topic = %short_topic(&effective_topic),
+                    %host,
                     from,
                     to,
                     parts = parts.len(),
@@ -1218,11 +1704,12 @@ impl EngineRunner {
                         .swarm
                         .behaviour_mut()
                         .mailbox
-                        .send_request(&relay_peer, request);
+                        .send_request(&host, request);
                     self.pending_mailbox_appends.insert(
                         request_id,
                         MailboxAppendCtx {
                             effective_topic: effective_topic.clone(),
+                            host,
                             version: None,
                         },
                     );
@@ -1230,26 +1717,66 @@ impl EngineRunner {
             }
             MailboxTaskMsg::HealEmpty {
                 effective_topic,
+                host,
                 to,
                 covers,
             } => {
-                self.complete_mailbox_heal(&effective_topic, to, &covers)
+                self.complete_mailbox_heal(&effective_topic, host, to, &covers)
                     .await;
+            }
+            MailboxTaskMsg::HostsLoaded {
+                effective_topic,
+                rows,
+                migrated,
+            } => {
+                let rewind = match self.groups.get_mut(&effective_topic) {
+                    Some(g) => {
+                        apply_loaded_hosts(g, rows, migrated);
+                        g.mailbox_unloaded_min_write.take()
+                    }
+                    None => return,
+                };
+                // Writes made before the rows loaded must still sit above
+                // every loaded host's W.
+                if let Some(v) = rewind {
+                    let hosts: Vec<(PeerId, u64)> = self
+                        .groups
+                        .get(&effective_topic)
+                        .map(|g| {
+                            g.mailbox_hosts
+                                .iter()
+                                .map(|(p, h)| (*p, h.acked_version.min(v.saturating_sub(1))))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (host, candidate) in hosts {
+                        self.set_mailbox_watermark(&effective_topic, host, candidate)
+                            .await;
+                    }
+                }
+                self.start_mailbox_drain(&effective_topic);
+                self.maybe_heal_mailbox(&effective_topic);
             }
         }
     }
 
     /// Final page applied: emit the completion event, release the session,
     /// and use the quiet moment to heal any append backlog.
-    async fn finish_mailbox_drain(&mut self, effective_topic: &str) {
-        let applied = if let Some(g) = self.groups.get_mut(effective_topic) {
-            g.mailbox_drain_in_flight = false;
-            std::mem::take(&mut g.mailbox_drain_applied)
-        } else {
-            0
+    async fn finish_mailbox_drain(&mut self, effective_topic: &str, host: PeerId) {
+        let applied = match self
+            .groups
+            .get_mut(effective_topic)
+            .and_then(|g| g.mailbox_hosts.get_mut(&host))
+        {
+            Some(h) => {
+                h.drain_in_flight = false;
+                std::mem::take(&mut h.drain_applied)
+            }
+            None => 0,
         };
         tracing::info!(
             topic = %short_topic(effective_topic),
+            %host,
             entries = applied,
             "mailbox drain complete"
         );
@@ -1260,7 +1787,9 @@ impl EngineRunner {
             topic: effective_topic.to_string(),
             entries: applied,
         });
-        self.maybe_heal_mailbox(effective_topic);
+        if self.ensure_mailbox_host(effective_topic, host) {
+            self.maybe_heal_host(effective_topic, host);
+        }
     }
 
     /// Group-scoped equivalent of `EngineCommand::RequestFullSync`: clear the
@@ -1333,16 +1862,29 @@ mod tests {
         assert_eq!(due, vec![1]);
         assert!(d.contains_key(&2) && !d.contains_key(&1));
 
-        // settle_covered: a fully-acked deferred version leaves BOTH sets
-        // (skip); a non-deferred version is untouched (its append is
-        // in-flight or done — acks say nothing about the relay).
-        let mut unacked: BTreeSet<u64> = [3, 4].into_iter().collect();
+        // settle_covered: a fully-acked deferred version leaves the window
+        // AND every host's unacked set (skip); a non-deferred version is
+        // untouched (its append is in-flight or done — acks say nothing
+        // about the hosts).
+        let host_a = libp2p::PeerId::random();
+        let host_b = libp2p::PeerId::random();
+        let mut hosts: HashMap<libp2p::PeerId, MailboxHostState> = HashMap::new();
+        for h in [host_a, host_b] {
+            hosts.insert(
+                h,
+                MailboxHostState {
+                    unacked: [3, 4].into_iter().collect(),
+                    ..MailboxHostState::default()
+                },
+            );
+        }
         let mut deferred: HashMap<u64, Instant> = HashMap::new();
         deferred.insert(3, later);
-        assert!(settle_covered(&mut unacked, &mut deferred, 3));
-        assert!(!unacked.contains(&3) && deferred.is_empty());
-        assert!(!settle_covered(&mut unacked, &mut deferred, 4));
-        assert!(unacked.contains(&4));
+        assert!(settle_covered(&mut hosts, &mut deferred, 3));
+        assert!(deferred.is_empty());
+        assert!(hosts.values().all(|h| !h.unacked.contains(&3)));
+        assert!(!settle_covered(&mut hosts, &mut deferred, 4));
+        assert!(hosts.values().all(|h| h.unacked.contains(&4)));
     }
 
     /// #107: a deferred version must keep blocking the watermark freshness
@@ -1438,6 +1980,10 @@ mod tests {
             LOCAL_SITE,
             entries,
             3,
+            &CursorSink {
+                host: "relay",
+                mirror_legacy: true,
+            },
         )
         .await
     }

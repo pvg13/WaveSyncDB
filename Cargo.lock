@@ -8717,6 +8717,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wavesync_anchor"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "sea-orm",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wavesyncdb",
+ "wavesyncdb_derive",
+]
+
+[[package]]
 name = "wavesync_relay"
 version = "0.5.0"
 dependencies = [
