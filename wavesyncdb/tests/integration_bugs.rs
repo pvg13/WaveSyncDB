@@ -3082,12 +3082,12 @@ async fn test_120_local_write_after_lamport_bump_reaches_vv_only_peer() {
         task_count(&a).await == BACKLOG
     })
     .await;
-    let a_peer = a.network_status().local_peer_id.0.clone();
+    let a_peer = common::local_peer_id(&a).await;
 
     // C joins and records A's (bumped) db_version.
     let url_c = mem_db("n120_c");
     let c = make_task_peer_interval(&url_c, &topic, 194, slow).await;
-    let c_peer = c.network_status().local_peer_id.0.clone();
+    let c_peer = common::local_peer_id(&c).await;
     assert_eventually(
         "C catches up and records A's bumped version",
         timeout,
@@ -3121,7 +3121,7 @@ async fn test_120_local_write_after_lamport_bump_reaches_vv_only_peer() {
     .await;
     // Let the ack land before B leaves.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let b_peer = b.network_status().local_peer_id.0.clone();
+    let b_peer = common::local_peer_id(&b).await;
     b.shutdown().await;
     drop(b);
     assert_eventually("A sees B disconnected", timeout, || async {
@@ -3267,7 +3267,7 @@ async fn test_122_push_burst_overflowing_apply_queue_converges() {
         || async { task_count(&b).await == BURST + 1 },
     )
     .await;
-    let b_peer = b.network_status().local_peer_id.0.clone();
+    let b_peer = common::local_peer_id(&b).await;
     assert_eventually("A's pending pushes to B all acked", timeout, || async {
         unacked_pushes_to(&a, &b_peer) == Some(0)
     })
@@ -3282,7 +3282,7 @@ async fn test_122_rolled_back_push_apply_is_not_acked() {
 
     let a = make_task_peer_queue(&mem_db("n122_ra"), &topic, 198, None).await;
     let b = make_task_peer_queue(&mem_db("n122_rb"), &topic, 199, None).await;
-    let b_peer = b.network_status().local_peer_id.0.clone();
+    let b_peer = common::local_peer_id(&b).await;
 
     task_row("warmup").insert(&a).await.unwrap();
     assert_eventually("B receives the warm-up row", timeout, || async {

@@ -47,6 +47,24 @@ pub async fn make_peer(db_url: &str, topic: &str, seed: u8) -> WaveSyncDb {
 }
 
 /// Poll `check` until it returns `true` or `timeout` elapses.
+/// A node's peer id. The engine publishes it with its first status update,
+/// which can land after `build()` returns: wait for it instead of reading an
+/// empty id (which makes every later comparison silently false).
+pub async fn local_peer_id(db: &wavesyncdb::WaveSyncDb) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let id = db.network_status().local_peer_id.0;
+        if !id.is_empty() {
+            return id;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the node never published its peer id"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 pub async fn assert_eventually<F, Fut>(desc: &str, timeout: Duration, mut check: F)
 where
     F: FnMut() -> Fut,

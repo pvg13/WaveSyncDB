@@ -54,8 +54,8 @@ async fn hints_of(db: &WaveSyncDb) -> PeerHints {
     }
 }
 
-fn peer_id(db: &WaveSyncDb) -> String {
-    db.network_status().local_peer_id.0
+async fn peer_id(db: &WaveSyncDb) -> String {
+    common::local_peer_id(db).await
 }
 
 fn connected_to(db: &WaveSyncDb, other: &str) -> bool {
@@ -98,8 +98,8 @@ async fn pex_rebuilds_mesh_after_the_introducer_leaves() {
     assert_eventually("B and C synced", TIMEOUT, || has(&b, "from-c")).await;
 
     let a = finish(isolated(&mem_db("pex_a"), &topic, "pw").with_peer_hints(&b_hints)).await;
-    let c_id = peer_id(&c);
-    let a_id = peer_id(&a);
+    let c_id = peer_id(&c).await;
+    let a_id = peer_id(&a).await;
     assert_eventually("A connects directly to C via PEX", TIMEOUT, || async {
         connected_to(&a, &c_id) && connected_to(&c, &a_id)
     })
@@ -140,8 +140,8 @@ async fn pex_gives_nothing_to_a_wrong_passphrase_peer() {
     })
     .await;
     tokio::time::sleep(Duration::from_secs(8)).await;
-    let c_id = peer_id(&c);
-    let m_id = peer_id(&m);
+    let c_id = peer_id(&c).await;
+    let m_id = peer_id(&m).await;
     assert_eq!(m.diagnostics().pex_addrs_learned, 0);
     assert!(!connected_to(&m, &c_id), "mallory must not learn C");
     assert!(!connected_to(&c, &m_id), "C must not learn mallory");
@@ -192,8 +192,8 @@ async fn pex_never_leaks_members_across_groups() {
         b_alpha.diagnostics().pex_requests_served >= 1,
         "B answered A's PEX request"
     );
-    let a_id = peer_id(&a);
-    let c_id = peer_id(&c);
+    let a_id = peer_id(&a).await;
+    let c_id = peer_id(&c).await;
     assert_eq!(
         a.diagnostics().pex_addrs_learned,
         0,
