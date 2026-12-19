@@ -241,6 +241,10 @@ pub enum NetworkEvent {
     /// signal in its own right — in the both-peers-offline scenario no
     /// `PeerSynced` can ever fire (there is no reachable peer), yet the
     /// woken device already holds every change the writer durably appended.
+    /// A push wake shortly after a process suspension also replays the
+    /// counts of entries drained since that suspension (the engine may have
+    /// drained them before the wake's caller subscribed), so the same
+    /// entries can be reported twice.
     MailboxDrained { topic: String, entries: u64 },
     /// A reconcile-digest exchange (#82) *proved* this peer holds data identical
     /// to ours for the given group — full convergence, not just matching

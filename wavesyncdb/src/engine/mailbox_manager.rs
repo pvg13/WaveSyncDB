@@ -128,6 +128,8 @@ pub(crate) struct MailboxFetchCtx {
     pub effective_topic: String,
     /// The mailbox host the fetch went to.
     pub host: PeerId,
+    /// The drain session the fetch belongs to (`MailboxHostState::drain_session`).
+    pub session: u64,
     /// The log being drained (must still be the host session's front slot).
     pub slot: MailboxSlot,
     /// The cursor the fetch was issued from (needed for the gap predicate).
@@ -215,6 +217,10 @@ pub(crate) struct MailboxHostState {
     pub days: std::collections::BTreeMap<u64, shadow::MailboxSlotState>,
     /// The in-flight drain session's remaining logs, front = being fetched.
     pub drain_slots: VecDeque<MailboxSlot>,
+    /// Id of the current (or last) drain session on this host. A page or
+    /// response from an older session (abandoned when the host connection
+    /// dropped, then restarted) must never advance the new session's plan.
+    pub drain_session: u64,
     /// Watermark W. Invariant: W is strictly below every version in
     /// `unacked`, so a healing delta built from `get_changes_since(W)`
     /// covers everything this host hasn't acked.
@@ -359,6 +365,7 @@ pub(crate) enum MailboxTaskMsg {
     DrainPageDone {
         effective_topic: String,
         host: PeerId,
+        session: u64,
         slot: MailboxSlot,
         last_seq: u64,
         epoch: u64,
@@ -1098,6 +1105,7 @@ impl EngineRunner {
         }
         h.drain_in_flight = true;
         h.drain_applied = 0;
+        h.drain_session = h.drain_session.wrapping_add(1);
         h.drain_slots = plan_host_drain(h, now);
         let drains_legacy = h.drain_slots.front() == Some(&MailboxSlot::Legacy);
         tracing::debug!(
@@ -1149,6 +1157,7 @@ impl EngineRunner {
             return DrainStep::Abandoned;
         }
         let (after_seq, _) = h.slot_state(slot);
+        let session = h.drain_session;
         let log = match slot {
             MailboxSlot::Legacy => g.topic_name.clone(),
             MailboxSlot::Day(d) => g.relay_ids.id(d),
@@ -1176,6 +1185,7 @@ impl EngineRunner {
             MailboxFetchCtx {
                 effective_topic: effective_topic.to_string(),
                 host,
+                session,
                 slot,
                 after_seq,
             },
@@ -1719,6 +1729,7 @@ impl EngineRunner {
         let MailboxFetchCtx {
             effective_topic,
             host,
+            session,
             slot,
             after_seq,
         } = ctx;
@@ -1729,7 +1740,11 @@ impl EngineRunner {
             .groups
             .get(effective_topic)
             .and_then(|g| g.mailbox_hosts.get(&host))
-            .is_some_and(|h| h.drain_in_flight && h.drain_slots.front() == Some(&slot));
+            .is_some_and(|h| {
+                h.drain_in_flight
+                    && h.drain_session == session
+                    && h.drain_slots.front() == Some(&slot)
+            });
         if !front_matches {
             tracing::debug!(
                 topic = %short_topic(effective_topic),
@@ -1895,6 +1910,7 @@ impl EngineRunner {
                 .send(MailboxTaskMsg::DrainPageDone {
                     effective_topic: topic,
                     host,
+                    session,
                     slot,
                     last_seq: outcome.last_seq,
                     epoch,
@@ -1913,6 +1929,7 @@ impl EngineRunner {
             MailboxTaskMsg::DrainPageDone {
                 effective_topic,
                 host,
+                session,
                 slot,
                 last_seq,
                 epoch,
@@ -1921,17 +1938,37 @@ impl EngineRunner {
                 tampered,
                 apply_failed,
             } => {
-                if let Some(h) = self
+                let current = match self
                     .groups
                     .get_mut(&effective_topic)
                     .and_then(|g| g.mailbox_hosts.get_mut(&host))
                 {
-                    let (cursor, _) = h.slot_state(slot);
-                    h.set_slot_state(slot, cursor.max(last_seq), Some(epoch));
-                    h.drain_applied += applied;
-                }
+                    Some(h) => {
+                        // The cursor was persisted by the page itself; keep
+                        // memory in step whichever session it came from.
+                        let (cursor, _) = h.slot_state(slot);
+                        h.set_slot_state(slot, cursor.max(last_seq), Some(epoch));
+                        let current = h.drain_in_flight && h.drain_session == session;
+                        if current {
+                            h.drain_applied += applied;
+                        }
+                        current
+                    }
+                    None => false,
+                };
                 if tampered {
                     self.trigger_group_reconcile(&effective_topic).await;
+                }
+                if !current {
+                    // A page of a session that was abandoned while it was
+                    // being applied (the host connection dropped; a new
+                    // session may already be running). Its entries ARE
+                    // applied: report them, so a push wake waiting for a
+                    // drain sees them, but never touch the new session's plan.
+                    if applied > 0 {
+                        self.report_mailbox_drained(&effective_topic, host, applied);
+                    }
+                    return;
                 }
                 if apply_failed {
                     // Leave the session; the next wake retries from the
@@ -2072,16 +2109,33 @@ impl EngineRunner {
             entries = applied,
             "mailbox drain complete"
         );
+        self.report_mailbox_drained(effective_topic, host, applied);
+        if self.ensure_mailbox_host(effective_topic, host) {
+            self.maybe_heal_host(effective_topic, host);
+        }
+    }
+
+    /// Count drained entries and emit `MailboxDrained` for them.
+    fn report_mailbox_drained(&mut self, effective_topic: &str, host: PeerId, applied: u64) {
+        tracing::debug!(
+            topic = %short_topic(effective_topic),
+            %host,
+            entries = applied,
+            "mailbox entries drained"
+        );
         self.diagnostics
             .mailbox_entries_drained
             .fetch_add(applied, std::sync::atomic::Ordering::Relaxed);
+        if applied > 0
+            && let Some((until, drained)) = self.drained_since_suspension.as_mut()
+            && tokio::time::Instant::now() < *until
+        {
+            *drained.entry(effective_topic.to_string()).or_default() += applied;
+        }
         self.emit_network_event(crate::network_status::NetworkEvent::MailboxDrained {
             topic: effective_topic.to_string(),
             entries: applied,
         });
-        if self.ensure_mailbox_host(effective_topic, host) {
-            self.maybe_heal_host(effective_topic, host);
-        }
     }
 
     /// Group-scoped equivalent of `EngineCommand::RequestFullSync`: clear the

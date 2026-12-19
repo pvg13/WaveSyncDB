@@ -48,6 +48,24 @@ impl EngineRunner {
                     force_relay_reset = force,
                     "Push wake — rediscovery and sync"
                 );
+                // Data the post-unfreeze drain already delivered, before
+                // this wake's caller was listening: replay it so the wake
+                // reports success instead of waiting for a drain that has
+                // nothing left to fetch.
+                if let Some((until, drained)) = self.drained_since_suspension.take()
+                    && tokio::time::Instant::now() < until
+                {
+                    for (topic, entries) in drained {
+                        tracing::info!(
+                            %topic,
+                            entries,
+                            "Push wake — replaying mailbox entries drained since the suspension"
+                        );
+                        self.emit_network_event(
+                            crate::network_status::NetworkEvent::MailboxDrained { topic, entries },
+                        );
+                    }
+                }
                 self.handle_resume(force).await;
                 false
             }

@@ -1315,6 +1315,7 @@ async fn run_engine(
         resume_retries_left: 0,
         last_loop_wall: std::time::SystemTime::now(),
         suspension_detected_until: None,
+        drained_since_suspension: None,
         api_key,
         keypair,
         nat_assumption_deadline: None,
@@ -1754,6 +1755,13 @@ struct EngineRunner {
     /// before the command is handled, so the handler's own live-gap check
     /// would miss.
     pub(crate) suspension_detected_until: Option<tokio::time::Instant>,
+    /// Mailbox entries drained (per group topic) since the last observed
+    /// suspension gap, kept until `SUSPENSION_MARK_TTL` runs out. After an
+    /// unfreeze the engine reconnects to the relay and drains on its own,
+    /// which can finish before the push wake that unfroze the process
+    /// subscribes for `MailboxDrained`. The `PushWake` handler replays these
+    /// counts so the wake still learns its data arrived.
+    pub(crate) drained_since_suspension: Option<(tokio::time::Instant, HashMap<String, u64>)>,
     /// API key for managed relay authentication.
     pub(crate) api_key: Option<String>,
     /// Keypair used for signing auth challenges (same identity as the swarm).
@@ -2787,6 +2795,10 @@ impl EngineRunner {
             );
             self.suspension_detected_until =
                 Some(tokio::time::Instant::now() + SUSPENSION_MARK_TTL);
+            self.drained_since_suspension = Some((
+                tokio::time::Instant::now() + SUSPENSION_MARK_TTL,
+                HashMap::new(),
+            ));
         }
         self.last_loop_wall = now;
     }
