@@ -17,6 +17,9 @@
 //! | `SECONDARY_TOPIC` | no | join a second (non-default) group on this topic |
 //! | `SECONDARY_PASSPHRASE` | no | passphrase for the secondary group |
 //! | `PUSH_TOKEN` | no | register this (dummy) push token with the relay so NotifyTopic is accepted |
+//! | `MAX_ACTIVE_RELAYS` | no | `with_max_active_relays(n)` (multi-homing) |
+//! | `PEER_HINTS` | no | comma-separated encoded `PeerHints` to pre-dial (`with_peer_hints`) |
+//! | `AUTONAT_SERVER` | no | `true` enables `with_autonat_server(true)` |
 //! | `RUST_LOG` | no | log level filter |
 //!
 //! When `SECONDARY_TOPIC` is set the peer joins a second group at runtime via
@@ -132,6 +135,20 @@ async fn main() -> Result<()> {
         builder = builder.with_mailbox_append_after(Duration::from_secs(secs));
     }
 
+    if let Ok(n) = std::env::var("MAX_ACTIVE_RELAYS")
+        && let Ok(n) = n.parse::<usize>()
+    {
+        builder = builder.with_max_active_relays(n);
+    }
+    if let Ok(list) = std::env::var("PEER_HINTS") {
+        for h in list.split(',').filter(|s| !s.is_empty()) {
+            builder = builder.with_peer_hints(h);
+        }
+    }
+    if matches!(std::env::var("AUTONAT_SERVER").as_deref(), Ok("true")) {
+        builder = builder.with_autonat_server(true);
+    }
+
     let db = builder.build().await.context("build WaveSyncDb")?;
     db.schema()
         .register(task::Entity)
@@ -177,6 +194,7 @@ async fn main() -> Result<()> {
         .route("/health", get(health))
         .route("/peers", get(peers))
         .route("/diagnostics", get(diagnostics))
+        .route("/hints", get(get_hints).post(add_hints))
         .route("/push_wake", post(push_wake))
         .route("/register_push", post(register_push))
         .route("/tasks", get(list_tasks).post(insert_task))
@@ -202,7 +220,31 @@ async fn peers(State(s): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "connected": status.connected_peers.len(),
         "relay": format!("{:?}", status.relay_status),
+        "relays": status
+            .relays
+            .iter()
+            .map(|r| format!("{}{:?}", if r.primary { "*" } else { "" }, r.status))
+            .collect::<Vec<_>>(),
     }))
+}
+
+/// This peer's connection hints, in the compact string form (what an app
+/// would put in an invite).
+async fn get_hints(State(s): State<AppState>) -> impl IntoResponse {
+    s.db.connection_hints().to_string()
+}
+
+/// Dial a peer from hints (body: the compact string form), as an app does
+/// after scanning an invite while running.
+async fn add_hints(State(s): State<AppState>, body: String) -> impl IntoResponse {
+    let hints: wavesyncdb::PeerHints = match body.trim().parse() {
+        Ok(h) => h,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    match s.db.add_peer_hints(&hints).await {
+        Ok(()) => (StatusCode::OK, String::new()),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn diagnostics(State(s): State<AppState>) -> impl IntoResponse {

@@ -140,7 +140,7 @@ async fn warm_up(h: &RunningHarness, a: &str, b: &str) {
 async fn conn_note(h: &RunningHarness, name: &str) -> String {
     match h.peer(name).diagnostics().await {
         Ok(d) => format!(
-            "{name}: direct={} relayed={} cached_dials={} relay={}",
+            "{name}: direct={} relayed={} cached_dials={} relay={} relays={} failovers={}",
             d.direct_connections_established,
             d.relayed_connections_established,
             d.cached_addr_dials,
@@ -150,7 +150,13 @@ async fn conn_note(h: &RunningHarness, name: &str) -> String {
                 .unwrap_or_else(|_| "?".into())
                 .split_whitespace()
                 .next()
-                .unwrap_or("?")
+                .unwrap_or("?"),
+            h.peer(name)
+                .relay_states()
+                .await
+                .map(|v| v.join("/"))
+                .unwrap_or_else(|_| "?".into()),
+            d.relay_failovers,
         ),
         Err(_) => format!("{name}: diag unavailable"),
     }
@@ -352,7 +358,6 @@ async fn relay_replaced_fallback_impl() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M2: fallback rotation never dials a single fallback (rotation every 4 retries aliases with the every-8-retries dial cadence, so every dial lands on the dead primary) — expected to pass after Phase 1 item 3 (multi-homing)"]
 async fn relay_replaced_fallback() {
     relay_replaced_fallback_impl().await;
 }
@@ -407,14 +412,15 @@ async fn split_relays_impl() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M2: members on different relays never meet, and failover never reaches a single fallback — expected to pass after Phase 1 item 3 (multi-homing)"]
 async fn split_relays() {
     split_relays_impl().await;
 }
 
 /// Scenario 5: two members that have never met, relay down from the start,
 /// not on a LAN (mDNS off), both on reachable addresses (no NAT). Desired:
-/// first contact still works (e.g. from addresses carried in the invite).
+/// first contact still works from the addresses carried in the invite:
+/// bob is handed alice's `connection_hints()` (as an app does after
+/// scanning alice's invite) and dials her directly.
 async fn first_contact_relay_down_impl() {
     let h = WaveSyncE2eHarness::new()
         .with_passphrase("first-contact")
@@ -426,6 +432,17 @@ async fn first_contact_relay_down_impl() {
         .await
         .expect("harness start");
     let mut report = Report::new("first_contact_relay_down");
+    // Let alice's engine report its listen addresses first.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let hints = h
+        .peer("alice")
+        .connection_hints()
+        .await
+        .expect("alice's connection hints");
+    h.peer("bob")
+        .add_peer_hints(&hints)
+        .await
+        .expect("hand alice's hints to bob");
     let r = deliver(&h, "alice", "bob", "first", WINDOW).await;
     report.record(
         "never met, relay down, no LAN",
@@ -436,7 +453,6 @@ async fn first_contact_relay_down_impl() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M2: with no relay and no LAN there is no way to learn a never-met peer's address — expected to pass after Phase 1 item 4 (invite-carried addresses; the test must then pass the invite)"]
 async fn first_contact_relay_down() {
     first_contact_relay_down_impl().await;
 }

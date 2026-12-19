@@ -1663,6 +1663,42 @@ impl RunningPeer {
             .relay)
     }
 
+    /// Per-relay states (`*` marks the primary), for scenario reports.
+    pub async fn relay_states(&self) -> Result<Vec<String>> {
+        Ok(http_client()
+            .get(format!("{}/peers", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<PeersResponse>()
+            .await?
+            .relays)
+    }
+
+    /// This peer's connection hints (`WaveSyncDb::connection_hints`), in
+    /// the compact string form an app would put in an invite.
+    pub async fn connection_hints(&self) -> Result<String> {
+        Ok(http_client()
+            .get(format!("{}/hints", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?)
+    }
+
+    /// Hand this peer another peer's hints (`WaveSyncDb::add_peer_hints`),
+    /// as an app does after scanning an invite.
+    pub async fn add_peer_hints(&self, hints: &str) -> Result<()> {
+        http_client()
+            .post(format!("{}/hints", self.base_url))
+            .body(hints.to_string())
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     /// Snapshot of the engine's diagnostics counters at this peer.
     /// Returns the wire-compatible JSON representation; we re-parse it
     /// as a typed value so scenarios can assert on specific counters.
@@ -1762,6 +1798,10 @@ struct PeersResponse {
     /// images built before the field existed.
     #[serde(default)]
     relay: String,
+    /// Per-relay state (`*` marks the primary), e.g. `["*Listening",
+    /// "Listening"]` with multi-homing.
+    #[serde(default)]
+    relays: Vec<String>,
 }
 
 /// Outcome of a simulated push wake (`POST /push_wake`). `result` mirrors
@@ -1835,6 +1875,10 @@ pub struct DiagnosticsSnapshot {
     pub catchup_rounds: u64,
     #[serde(default)]
     pub catchup_responses_applied: u64,
+    #[serde(default)]
+    pub relay_failovers: u64,
+    #[serde(default)]
+    pub autonat_probes_served: u64,
     #[serde(default)]
     pub sync_rtt_histogram: Vec<(u64, u64)>,
 }
