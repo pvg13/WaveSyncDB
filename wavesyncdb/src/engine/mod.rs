@@ -1737,14 +1737,15 @@ impl EngineRunner {
     fn reconcile_quic_listeners(&mut self) {}
 
     /// Listen on the unspecified QUIC address(es): `/ip4/0.0.0.0/udp/<port>/quic-v1`
-    /// always, plus `/ip6/::/udp/<port>/quic-v1` when IPv6 is enabled. This is the default bind strategy
+    /// always, plus `/ip6/::/udp/<port>/quic-v1` when IPv6 is enabled, and the
+    /// TCP equivalents when TCP is enabled. This is the default bind strategy
     /// on every platform except iOS's concrete-interface bind (#72); iOS also
     /// falls back to it when the experimental `ios_unspecified_quic_bind`
     /// toggle selects the unspecified arm for the on-device A/B verdict (#73)
     /// — shared here so the two call sites can't drift apart. A v4 QUIC listen
     /// failure is fatal (propagated, matching the pre-existing non-iOS
-    /// behavior this was extracted from); a v6 failure is logged and
-    /// non-fatal since dual-stack is a bonus, not a requirement.
+    /// behavior this was extracted from); IPv6 and TCP failures are logged
+    /// and non-fatal, so a host without IPv6 still starts.
     ///
     /// The port is the one from [`Self::preferred_listen_port`] (fixed,
     /// saved from the last run, or 0); a taken port falls back to 0.
@@ -1763,6 +1764,17 @@ impl EngineRunner {
                 .with(Protocol::Udp(port))
                 .with(Protocol::QuicV1)
         };
+        let tcp4 = |port: u16| {
+            libp2p::Multiaddr::empty()
+                .with(Protocol::Ip4(Ipv4Addr::UNSPECIFIED))
+                .with(Protocol::Tcp(port))
+        };
+        let tcp6 = |port: u16| {
+            libp2p::Multiaddr::empty()
+                .with(Protocol::Ip6(Ipv6Addr::UNSPECIFIED))
+                .with(Protocol::Tcp(port))
+        };
+
         let t1 = std::time::Instant::now();
         self.listen_with_port_fallback("quic4", quic4)?;
         tracing::info!("DIAG listen_on(QUIC v4) returned in {:?}", t1.elapsed());
@@ -1772,7 +1784,36 @@ impl EngineRunner {
         {
             tracing::warn!("QUIC IPv6 listen failed (non-fatal; no IPv6 on this host?): {e}");
         }
+        // TCP (opt-in transport) used to have no listener at all, so a
+        // TCP-only path could only ever be dialed outward. Listen on both
+        // families; failures are non-fatal.
+        if self.config.tcp_enabled {
+            if let Err(e) = self.listen_with_port_fallback("tcp4", tcp4) {
+                tracing::warn!("TCP IPv4 listen failed (non-fatal): {e}");
+            }
+            if self.config.ipv6
+                && let Err(e) = self.listen_with_port_fallback("tcp6", tcp6)
+            {
+                tracing::warn!("TCP IPv6 listen failed (non-fatal; no IPv6 on this host?): {e}");
+            }
+        }
         Ok(())
+    }
+
+    /// Handle swarm events until none arrives for 20 ms (250 ms at most).
+    /// See the call site in `run` for why.
+    async fn drain_listen_address_burst(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        loop {
+            let quiet = (tokio::time::Instant::now() + Duration::from_millis(20)).min(deadline);
+            match tokio::time::timeout_at(quiet, self.swarm.select_next_some()).await {
+                Ok(event) => self.handle_swarm_event(event).await,
+                Err(_) => return,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+        }
     }
 
     /// Port to try first for listener `family` (`quic4`, `quic6`, `tcp4`,
@@ -2707,6 +2748,20 @@ impl EngineRunner {
                 tracing::info!("Dialing rendezvous server: {}", rendezvous_addr);
             }
         }
+
+        // Let the listeners report their addresses before dialing any sync
+        // peer. A wildcard listen expands to one `NewListenAddr` per
+        // interface, and each one makes identify push our addresses to every
+        // connected peer. If a peer connects first (bootstrap, cached
+        // pre-dial: both complete in well under a millisecond on a LAN or
+        // loopback), that burst of pushes overflows libp2p's limit of 10
+        // identify streams per connection, which can drop the peer's
+        // initial identify exchange; pushes are then ignored too, and the
+        // peer never learns our listen addresses for its address cache.
+        // Draining the burst first (normally ~1 ms; returns after 20 ms of
+        // quiet, 250 ms at most) means the first identify already carries
+        // every address. Events are handled exactly as in the main loop.
+        self.drain_listen_address_burst().await;
 
         // Dial bootstrap peers, grouping by peer-id so that multiple
         // multiaddrs targeting the same peer (a common case when the

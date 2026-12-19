@@ -30,6 +30,22 @@
   `MAX_ADDRS_PER_PEER`. No wire change. The table gains a `kind` column
   (added idempotently; older binaries keep working on a migrated
   database).
+- **IPv6 and TCP listeners (M2).** QUIC already listened on IPv6 (`::`)
+  by default and advertised global IPv6 addresses over identify; those are
+  now cached and ranked as direct addresses. A test covers reconnecting
+  over IPv6 alone from the cache. With `with_tcp_enabled(true)` the engine
+  now also *listens* on TCP, IPv4 and IPv6 (before, it built the TCP
+  transport but never listened, so TCP could only dial out). An IPv6 or TCP
+  listen failure is logged and never fails startup.
+
+### Fixed
+
+- **Peers sometimes never learned each other's listen addresses.** A just
+  started engine that connected before its listeners had reported every
+  interface address sent one identify push per address. That overflowed
+  libp2p's limit of 10 identify streams per connection and could drop the
+  initial identify exchange. The engine now handles the listen-address
+  burst (normally about 1 ms, at most 250 ms) before dialing sync peers.
 
 ## v0.10.1 — 19/12/2026
 

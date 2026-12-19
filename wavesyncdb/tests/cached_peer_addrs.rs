@@ -216,3 +216,180 @@ async fn both_restart_reconnect_from_cache_without_discovery() {
     )
     .await;
 }
+
+/// A free UDP port on `[::1]`, or `None` when this host has no IPv6
+/// loopback (the IPv6 test then skips).
+fn free_v6_udp_port() -> Option<u16> {
+    let sock = std::net::UdpSocket::bind("[::1]:0").ok()?;
+    Some(sock.local_addr().ok()?.port())
+}
+
+async fn cached_rows(db_url: &str) -> Vec<(String, String, String)> {
+    use sea_orm::{ConnectionTrait, Statement};
+    let raw = sea_orm::Database::connect(db_url).await.unwrap();
+    let rows = raw
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT peer_id, multiaddr, kind FROM _wavesync_peer_addrs",
+        ))
+        .await
+        .unwrap();
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.try_get::<String>("", "peer_id").unwrap(),
+                r.try_get::<String>("", "multiaddr").unwrap(),
+                r.try_get::<String>("", "kind").unwrap(),
+            )
+        })
+        .collect();
+    raw.close().await.unwrap();
+    out
+}
+
+async fn delete_cached_rows_except_ip6(db_url: &str) {
+    use sea_orm::ConnectionTrait;
+    let raw = sea_orm::Database::connect(db_url).await.unwrap();
+    raw.execute_unprepared("DELETE FROM _wavesync_peer_addrs WHERE multiaddr NOT LIKE '/ip6/%'")
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+}
+
+async fn make_v6_peer(
+    db_url: &str,
+    topic: &str,
+    seed: u8,
+    port: Option<u16>,
+    bootstrap: Option<&str>,
+) -> wavesyncdb::WaveSyncDb {
+    let mut b = wavesyncdb::WaveSyncDbBuilder::new(db_url, topic)
+        .with_node_id(common::make_node_id(seed))
+        .with_mdns_enabled(false)
+        .with_ipv6(true)
+        .with_sync_interval(Duration::from_secs(2));
+    if let Some(p) = port {
+        b = b.with_listen_port(p);
+    }
+    if let Some(addr) = bootstrap {
+        b = b.with_bootstrap_peer(addr);
+    }
+    let peer = b.build().await.expect("Failed to create v6 peer");
+    peer.schema()
+        .register(common::task::Entity)
+        .sync()
+        .await
+        .expect("Failed to sync schema");
+    peer
+}
+
+/// IPv6: the engine listens on `::` (QUIC), advertises its IPv6 listen
+/// addresses over identify, and those are cached as direct addresses. After
+/// both peers restart with every IPv4 cache row removed and no discovery at
+/// all, they reconnect over IPv6 alone. Skips on hosts without `::1`.
+#[tokio::test]
+async fn ipv6_listen_addresses_are_cached_and_redialed() {
+    common::init_test_tracing();
+    let Some(port_b) = free_v6_udp_port() else {
+        eprintln!("skipping: no IPv6 loopback on this host");
+        return;
+    };
+    let topic = format!("test-addrcache-v6-{}", Uuid::new_v4());
+    let url_a = mem_db("addrcache_v6_a");
+    let url_b = mem_db("addrcache_v6_b");
+
+    // First meeting: A bootstraps to B over [::1] (B on a fixed port).
+    {
+        let b = make_v6_peer(&url_b, &topic, 119, Some(port_b), None).await;
+        let b_id = b.network_status().local_peer_id.0.clone();
+        let boot = format!("/ip6/::1/udp/{port_b}/quic-v1/p2p/{b_id}");
+        let a = make_v6_peer(&url_a, &topic, 0, None, Some(&boot)).await;
+        insert_task(&a, "v6-before").await;
+        assert_eventually(
+            "B receives A's write over [::1]",
+            Duration::from_secs(20),
+            || async { task_count(&b).await == 1 },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // B learned A's IPv6 listen address from identify (A was not the
+    // listener of that connection, so this can only come from identify).
+    let b_rows = cached_rows(&url_b).await;
+    assert!(
+        b_rows
+            .iter()
+            .any(|(_, addr, kind)| addr.starts_with("/ip6/::1/") && kind == "listen"),
+        "B must cache A's advertised IPv6 listen address as kind=listen: {b_rows:?}"
+    );
+
+    wait_saved_ports_free(&url_a).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while std::net::UdpSocket::bind(format!("[::]:{port_b}")).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B's fixed port never freed"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    delete_cached_rows_except_ip6(&url_a).await;
+    delete_cached_rows_except_ip6(&url_b).await;
+
+    let b = make_v6_peer(&url_b, &topic, 119, Some(port_b), None).await;
+    let a = make_v6_peer(&url_a, &topic, 0, None, None).await;
+    insert_task(&a, "v6-after").await;
+    assert_eventually(
+        "peers reconnect over IPv6 from the cache alone",
+        Duration::from_secs(30),
+        || async { task_count(&b).await == 2 },
+    )
+    .await;
+}
+
+/// With TCP enabled the engine now listens on TCP too, IPv4 and IPv6 (it
+/// used to build the transport but never listen on it). Uses a fixed port
+/// so the test can connect to it; the IPv6 half skips without `::1`.
+#[tokio::test]
+async fn tcp_enabled_listens_on_ipv4_and_ipv6() {
+    common::init_test_tracing();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let peer = wavesyncdb::WaveSyncDbBuilder::new(
+        &mem_db("tcp_listen"),
+        &format!("test-tcp-listen-{}", Uuid::new_v4()),
+    )
+    .with_node_id(common::make_node_id(0))
+    .with_mdns_enabled(false)
+    .with_tcp_enabled(true)
+    .with_listen_port(port)
+    .build()
+    .await
+    .expect("Failed to create TCP peer");
+
+    assert_eventually(
+        "TCP IPv4 listener accepts",
+        Duration::from_secs(10),
+        || async {
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+        },
+    )
+    .await;
+    if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+        assert_eventually(
+            "TCP IPv6 listener accepts",
+            Duration::from_secs(10),
+            || async { tokio::net::TcpStream::connect(("::1", port)).await.is_ok() },
+        )
+        .await;
+    }
+    peer.shutdown().await;
+}

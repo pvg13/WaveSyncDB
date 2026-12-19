@@ -66,6 +66,7 @@ Other structural facts:
 2. **IPv6 first.** Make sure the engine listens on and advertises global IPv6. Most mobile carriers hand out IPv6, which bypasses CGNAT entirely.
    - Measure on the #108/#109 device days.
    - This may be the single biggest relay-ratio reducer for cellular.
+   - **Done (as built).** Checked: QUIC already listened on `/ip6/::/udp/…` (default `ipv6 = true`; failure non-fatal) and identify already advertised every interface address, global IPv6 included. Added: cached IPv6 addresses rank as direct (global v6 = top rank; ULA = LAN; link-local is dropped because it is undialable without a zone). With `with_tcp_enabled(true)` the engine now listens on TCP v4 and v6; before, it had no TCP listener at all. The v6 listen port is stable too (saved separately). The engine also handles the listen-address burst (≤ 250 ms, normally ~1 ms) before dialing sync peers: the identify push per new address overflowed libp2p's 10-streams-per-connection limit and dropped the initial identify exchange, so a peer could miss all of our addresses (the IPv6 test failed intermittently on this before the fix; 5 of 5 runs passed with 0 dropped identify streams after). Measured locally on `::1` only: this host has no global IPv6, so the carrier measurement remains for the #108/#109 device days.
 3. **Multi-homing.**
    - Hold reservations on up to N configured relays at once (default 2).
    - Announce presence on all of them.
