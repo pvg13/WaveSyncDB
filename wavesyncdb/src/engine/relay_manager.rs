@@ -833,24 +833,31 @@ impl EngineRunner {
             .map(|(pid, addrs)| (*pid, addrs.clone()))
             .collect();
 
-        // With no relay connection, a circuit address is a guaranteed
-        // failure (the dial is canceled locally) — dialing it anyway
-        // inflates the peer's backoff, which then DELAYS the real
-        // recovery once the relay returns. Filter circuit addrs out of
-        // sweep dials until the relay leg exists.
-        let relay_usable = matches!(
-            self.relay_state,
-            RelayState::Connected { .. } | RelayState::Listening { .. }
-        );
+        // A circuit address only works through a relay we are connected
+        // to right now; otherwise it is a guaranteed failure (the dial is
+        // canceled locally) — dialing it anyway inflates the peer's
+        // backoff, which then DELAYS the real recovery once the relay
+        // returns. Keep only circuits through the connected relay, and
+        // dial direct addresses first (libp2p tries them in order).
+        let connected_relay = match self.relay_state {
+            RelayState::Connected { relay_peer_id, .. }
+            | RelayState::Listening { relay_peer_id } => Some(relay_peer_id),
+            _ => None,
+        };
+        let tcp_enabled = self.config.tcp_enabled;
 
         for (pid, addrs) in candidates {
             let mut addrs = dialable_addrs_preferring_direct(addrs, self.suppress_relay_dial(&pid));
-            if !relay_usable {
-                addrs.retain(|a| {
-                    !a.iter()
-                        .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
-                });
-            }
+            addrs.retain(|a| {
+                super::uses_native_transport(a, tcp_enabled)
+                    && (!crate::peer_addrs::is_circuit_addr(a)
+                        || (connected_relay.is_some()
+                            && crate::peer_addrs::circuit_relay_peer(a) == connected_relay))
+            });
+            // Stable sort: direct before circuit, otherwise the stored
+            // (ranked or relay-vouched) order is kept.
+            addrs.sort_by_key(crate::peer_addrs::is_circuit_addr);
+            addrs.dedup();
             if addrs.is_empty() {
                 continue;
             }

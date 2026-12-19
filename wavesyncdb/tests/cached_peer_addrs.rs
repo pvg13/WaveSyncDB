@@ -91,3 +91,128 @@ async fn cached_addresses_used_at_cold_start() {
         snap.cached_addr_dials
     );
 }
+
+/// A peer with mDNS OFF and no relay / rendezvous / bootstrap: its ONLY
+/// way to find anyone is the on-disk address cache (cold-start pre-dial
+/// plus the reconnect sweep over cached peers).
+async fn make_isolated_peer(db_url: &str, topic: &str, seed: u8) -> wavesyncdb::WaveSyncDb {
+    let peer = wavesyncdb::WaveSyncDbBuilder::new(db_url, topic)
+        .with_node_id(common::make_node_id(seed))
+        .with_mdns_enabled(false)
+        .with_sync_interval(Duration::from_secs(2))
+        .build()
+        .await
+        .expect("Failed to create isolated peer");
+    peer.schema()
+        .register(common::task::Entity)
+        .sync()
+        .await
+        .expect("Failed to sync schema");
+    peer
+}
+
+async fn task_count(db: &wavesyncdb::WaveSyncDb) -> usize {
+    use sea_orm::EntityTrait;
+    common::task::Entity::find()
+        .all(db)
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0)
+}
+
+async fn insert_task(db: &wavesyncdb::WaveSyncDb, id: &str) {
+    use sea_orm::{ActiveModelTrait, Set};
+    common::task::ActiveModel {
+        id: Set(id.to_string()),
+        title: Set(format!("task-{id}")),
+        completed: Set(false),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+}
+
+/// Wait until the listen ports `db_url`'s engine saved can be bound again.
+/// Only needed because both "restarts" happen inside one test process: a
+/// real restart exits the process and frees its sockets at once, but here
+/// the old engine's QUIC sockets stay bound until its connections finish
+/// closing, and the new engine would fall back to a random port.
+async fn wait_saved_ports_free(db_url: &str) {
+    use sea_orm::{ConnectionTrait, Statement};
+    let raw = sea_orm::Database::connect(db_url).await.unwrap();
+    let rows = raw
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT key, value FROM _wavesync_meta WHERE key LIKE 'listen_port_quic%'",
+        ))
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+    let ports: Vec<(String, u16)> = rows
+        .into_iter()
+        .map(|r| {
+            let key: String = r.try_get("", "key").unwrap();
+            let v: Vec<u8> = r.try_get("", "value").unwrap();
+            (key, u16::from_le_bytes([v[0], v[1]]))
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    for (key, port) in ports {
+        let bind = if key.ends_with('6') {
+            format!("[::]:{port}")
+        } else {
+            format!("0.0.0.0:{port}")
+        };
+        while std::net::UdpSocket::bind(&bind).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "saved port {bind} never freed"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Meet once (mDNS), then restart BOTH peers with no discovery at all. They
+/// must find each other again from the address cache alone — the "met
+/// yesterday, relay down today" case.
+///
+/// Before M2 the cache held only each connection's remote endpoint, and
+/// every engine bound a fresh random port on each start, so after both
+/// peers restarted every cached address pointed at a port nobody listened
+/// on any more: the peers never reconnected.
+#[tokio::test]
+async fn both_restart_reconnect_from_cache_without_discovery() {
+    common::init_test_tracing();
+    let topic = format!("test-addrcache-{}", Uuid::new_v4());
+    let url_a = mem_db("addrcache_a");
+    let url_b = mem_db("addrcache_b");
+
+    {
+        let a = make_peer(&url_a, &topic, 0).await;
+        let b = make_peer(&url_b, &topic, 119).await;
+        insert_task(&a, "before-restart").await;
+        assert_eventually(
+            "B receives A's first write",
+            Duration::from_secs(20),
+            || async { task_count(&b).await == 1 },
+        )
+        .await;
+        // Let the spawned cache writes (identify + connection) commit.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+    wait_saved_ports_free(&url_a).await;
+    wait_saved_ports_free(&url_b).await;
+
+    let a = make_isolated_peer(&url_a, &topic, 0).await;
+    let b = make_isolated_peer(&url_b, &topic, 119).await;
+    insert_task(&a, "after-restart").await;
+    assert_eventually(
+        "B receives A's post-restart write with no discovery (cache only)",
+        Duration::from_secs(30),
+        || async { task_count(&b).await == 2 },
+    )
+    .await;
+}

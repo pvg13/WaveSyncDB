@@ -286,10 +286,20 @@ impl EngineRunner {
             tracing::debug!("peer_addrs::gc failed: {e}");
         }
 
-        let cached = match crate::peer_addrs::load_recent(&db, MAX_AGE_SECS, MAX_FAIL_COUNT).await {
+        // Ranked per peer: direct addresses (global, then LAN, then
+        // loopback) before circuits, never-failed before failed, bounded
+        // per peer. See `peer_addrs::load_ranked`.
+        let cached = match crate::peer_addrs::load_ranked(
+            &db,
+            MAX_AGE_SECS,
+            MAX_FAIL_COUNT,
+            crate::peer_addrs::MAX_ADDRS_PER_PEER,
+        )
+        .await
+        {
             Ok(v) => v,
             Err(e) => {
-                tracing::debug!("peer_addrs::load_recent failed: {e}");
+                tracing::debug!("peer_addrs::load_ranked failed: {e}");
                 return;
             }
         };
@@ -299,43 +309,66 @@ impl EngineRunner {
             return;
         }
 
+        // Relays a cached circuit may go through: the configured relay and
+        // its fallbacks. A circuit via any other relay can't be dialed (we
+        // never connect to that relay), so it is skipped.
+        let known_relays: std::collections::HashSet<libp2p::PeerId> = self
+            .config
+            .relay_server
+            .iter()
+            .chain(self.config.relay_fallbacks.iter())
+            .filter_map(|a| match a.iter().last() {
+                Some(libp2p::multiaddr::Protocol::P2p(pid)) => Some(pid),
+                _ => None,
+            })
+            .collect();
+
         tracing::info!(
-            "Pre-dialing {} cached peer address(es) from previous session",
+            "Pre-dialing from {} cached peer address(es) of the previous session",
             cached.len()
         );
+        // Budget for the address-only pre-dials below. Each one holds a slot
+        // of the swarm's pending-outgoing limit (10) until it connects or its
+        // handshake times out (~5s for a stale address), and a full limit
+        // makes libp2p DENY every other dial meanwhile — mDNS discoveries and
+        // relay introductions included. So only the best couple of direct
+        // addresses per peer are pre-dialed here, with a global cap that
+        // leaves headroom; every cached address still goes into
+        // `wanted_peers`, whose reconnect sweep (first tick right after
+        // startup) dials all of a peer's addresses in one pending slot.
+        const MAX_PREDIALS: usize = 6;
+        const MAX_PREDIALS_PER_PEER: usize = 2;
+        let mut predials = 0usize;
+        let mut per_peer: std::collections::HashMap<libp2p::PeerId, usize> =
+            std::collections::HashMap::new();
         for entry in cached {
-            // Skip the relay (its dial goes through `try_dial_relay` and
-            // we don't want a second uncoordinated path competing with
-            // the reservation state machine).
-            if let Some(ref relay_addr) = self.config.relay_server
-                && let Some(libp2p::multiaddr::Protocol::P2p(relay_pid)) = relay_addr.iter().last()
-                && entry.peer_id == relay_pid.to_string()
+            let Ok(pid) = entry.peer_id.parse::<libp2p::PeerId>() else {
+                continue;
+            };
+            // Skip relays (their dial goes through `try_dial_relay` and we
+            // don't want a second uncoordinated path competing with the
+            // reservation state machine) and ourselves.
+            if known_relays.contains(&pid) || pid == self.local_peer_id {
+                continue;
+            }
+            let addr = entry.multiaddr;
+            if !super::uses_native_transport(&addr, self.config.tcp_enabled) {
+                continue;
+            }
+
+            let relay = crate::peer_addrs::circuit_relay_peer(&addr);
+            if crate::peer_addrs::is_circuit_addr(&addr)
+                && !relay.is_some_and(|r| known_relays.contains(&r))
             {
                 continue;
             }
 
-            let addr: libp2p::Multiaddr = match entry.multiaddr.parse() {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::debug!(
-                        "skipping un-parseable cached multiaddr {}: {e}",
-                        entry.multiaddr
-                    );
-                    continue;
-                }
-            };
-
             // Remember the peer for the reconnect sweep regardless of how
             // the pre-dial below goes — cached peers are topic members we
-            // should keep trying to reach (N14).
-            if let Ok(pid) = entry.peer_id.parse::<libp2p::PeerId>() {
-                self.wanted_peers.entry(pid).or_default().push(addr.clone());
-            }
+            // should keep trying to reach (N14). Ranked order is kept.
+            self.wanted_peers.entry(pid).or_default().push(addr.clone());
 
-            let is_circuit = addr
-                .iter()
-                .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit));
-            if is_circuit && self.config.relay_server.is_some() {
+            if relay.is_some() {
                 // Hold circuit dials until the relay connection exists —
                 // issued now they are CANCELED (not queued) by the relay
                 // client, and the failure starts the dial backoff that
@@ -345,6 +378,17 @@ impl EngineRunner {
                 continue;
             }
 
+            let n = per_peer.entry(pid).or_default();
+            if predials >= MAX_PREDIALS || *n >= MAX_PREDIALS_PER_PEER {
+                continue;
+            }
+            *n += 1;
+            predials += 1;
+
+            // Address-only dial (no peer id), as before: a failure carries no
+            // peer id, so it does not start the peer's dial backoff, and it
+            // does not occupy libp2p's per-peer "already dialing" slot, so a
+            // relay introduction arriving meanwhile still dials at once.
             match self.swarm.dial(addr.clone()) {
                 Ok(()) => {
                     self.diagnostics
@@ -357,6 +401,47 @@ impl EngineRunner {
                 Err(e) => tracing::debug!("cached pre-dial of {addr} failed: {e}"),
             }
         }
+    }
+
+    /// Write the identify-reported listen addresses of `peer` to the address
+    /// cache. Called once `peer` has proven membership of one of our groups
+    /// (its sync request or push passed the group's checks), so an arbitrary
+    /// peer that merely connects can't plant dial targets in the cache.
+    /// Cheap when there is nothing pending (one map lookup), which is the
+    /// common case: addresses are flushed once per identify exchange.
+    ///
+    /// The first proof on a connection also pushes our own identify info to
+    /// the peer, once. The identify exchange at connect time races the
+    /// listen-address flood of a just-started engine: libp2p caps identify
+    /// streams per connection and drops the excess, so the peer may never
+    /// have received our complete listen addresses. One push after the
+    /// first sync round trip, when our addresses have settled, fixes that.
+    pub(super) fn persist_learned_addrs(&mut self, peer: libp2p::PeerId) {
+        if self.member_peers.insert(peer) {
+            self.swarm.behaviour_mut().identify.push([peer]);
+        }
+        let Some(addrs) = self.learned_listen_addrs.remove(&peer) else {
+            return;
+        };
+        let learned: Vec<(libp2p::Multiaddr, crate::peer_addrs::AddrKind)> = addrs
+            .into_iter()
+            .map(|a| {
+                let kind = if crate::peer_addrs::is_circuit_addr(&a) {
+                    crate::peer_addrs::AddrKind::Circuit
+                } else {
+                    crate::peer_addrs::AddrKind::Listen
+                };
+                (a, kind)
+            })
+            .collect();
+        let db = self.default_group().db.clone();
+        let peer_str = peer.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = crate::peer_addrs::record_learned(&db, &peer_str, &learned, false).await
+            {
+                tracing::debug!("peer_addrs::record_learned (identify) failed: {e}");
+            }
+        });
     }
 
     pub(super) fn trigger_rediscovery(&mut self) {

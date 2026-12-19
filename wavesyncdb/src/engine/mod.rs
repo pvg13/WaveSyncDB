@@ -276,6 +276,19 @@ pub struct EngineConfig {
     /// engine start — that lets the bind strategy be flipped from an Xcode
     /// scheme without a rebuild.
     pub ios_unspecified_quic_bind: bool,
+    /// Fixed local port for the unspecified-address listeners (QUIC, and TCP
+    /// when enabled), IPv4 and IPv6. `None` (default) lets
+    /// [`EngineConfig::stable_listen_port`] decide. Set this on hosts with a
+    /// firewall rule or port forward for the engine.
+    pub listen_port: Option<u16>,
+    /// Re-bind the port the engine listened on last time (saved in the
+    /// database), falling back to a random port if it is taken. Default:
+    /// `true`. Peers cache each other's listen addresses so they can
+    /// reconnect without discovery (no relay, no mDNS); a new random port
+    /// on every start would make those cached addresses stale as soon as
+    /// the peer restarts. Ignored when `listen_port` is set. iOS's
+    /// concrete-interface bind always uses a random port.
+    pub stable_listen_port: bool,
     /// Whether local writes are appended to the relay's durable encrypted
     /// mailbox and drained from it on wake (default: `true`). Effective only
     /// when a relay is configured and the group has a passphrase (no group
@@ -325,6 +338,8 @@ impl Default for EngineConfig {
             circuit_max_duration: Duration::from_secs(3600),
             tcp_enabled: false,
             ios_unspecified_quic_bind: false,
+            listen_port: None,
+            stable_listen_port: true,
             mailbox_enabled: true,
             mailbox_append_after: None,
             remote_apply_queue_capacity: REMOTE_APPLY_QUEUE_CAPACITY,
@@ -523,6 +538,142 @@ fn quic_listen_multiaddr(ip: std::net::IpAddr) -> libp2p::Multiaddr {
     addr.push(Protocol::Udp(0));
     addr.push(Protocol::QuicV1);
     addr
+}
+
+/// Most identify-reported listen addresses kept per peer before ranking;
+/// the cache itself keeps at most `peer_addrs::MAX_ADDRS_PER_PEER`.
+const MAX_IDENTIFY_ADDRS: usize = 16;
+
+/// Whether this engine can dial `addr` at all: plain IP/DNS + UDP/QUIC-v1,
+/// or + TCP when TCP is enabled, optionally followed by `/p2p/<id>`. For a
+/// circuit only the relay leg (before `/p2p-circuit`) is checked. Rejects
+/// websocket / webtransport / webrtc / quic-draft-29 addresses, which the
+/// native swarm has no transport for; dialing them would only burn a dial
+/// attempt and start the peer's dial backoff.
+pub(crate) fn uses_native_transport(addr: &libp2p::Multiaddr, tcp_enabled: bool) -> bool {
+    use libp2p::multiaddr::Protocol;
+    let mut it = addr.iter();
+    if !matches!(
+        it.next(),
+        Some(
+            Protocol::Ip4(_)
+                | Protocol::Ip6(_)
+                | Protocol::Dns(_)
+                | Protocol::Dns4(_)
+                | Protocol::Dns6(_)
+        )
+    ) {
+        return false;
+    }
+    let ok = match it.next() {
+        Some(Protocol::Udp(_)) => matches!(it.next(), Some(Protocol::QuicV1)),
+        Some(Protocol::Tcp(_)) => tcp_enabled,
+        _ => false,
+    };
+    if !ok {
+        return false;
+    }
+    // Only `/p2p/<id>` (and, for a circuit, the circuit hop) may follow.
+    it.all(|p| matches!(p, Protocol::P2p(_) | Protocol::P2pCircuit))
+}
+
+/// Drop a trailing `/p2p/<id>` so the same direct address learned with and
+/// without it is one cache row.
+fn strip_trailing_p2p(mut addr: libp2p::Multiaddr) -> libp2p::Multiaddr {
+    if !crate::peer_addrs::is_circuit_addr(&addr)
+        && matches!(
+            addr.iter().last(),
+            Some(libp2p::multiaddr::Protocol::P2p(_))
+        )
+    {
+        addr.pop();
+    }
+    addr
+}
+
+/// The address-cache entry for an established connection, if any:
+/// `(address, kind, proven)`. See `peer_addrs::AddrKind`.
+fn endpoint_cache_entry(
+    endpoint: &libp2p::core::ConnectedPoint,
+    tcp_enabled: bool,
+) -> Option<(libp2p::Multiaddr, crate::peer_addrs::AddrKind, bool)> {
+    use crate::peer_addrs::AddrKind;
+    let (addr, kind, proven) = match endpoint {
+        libp2p::core::ConnectedPoint::Dialer { address, .. } => {
+            if addr_is_relayed(address) {
+                (address.clone(), AddrKind::Circuit, true)
+            } else {
+                (strip_trailing_p2p(address.clone()), AddrKind::Dialed, true)
+            }
+        }
+        libp2p::core::ConnectedPoint::Listener { .. } if endpoint_is_relayed(endpoint) => {
+            // Inbound circuit: the remote address is a bare `/p2p/<id>`.
+            return None;
+        }
+        libp2p::core::ConnectedPoint::Listener { send_back_addr, .. } => (
+            strip_trailing_p2p(send_back_addr.clone()),
+            AddrKind::Observed,
+            false,
+        ),
+    };
+    // Loopback is fine here: we just reached the peer over it, so it runs on
+    // this host.
+    (crate::peer_addrs::is_cacheable_addr(&addr, true) && uses_native_transport(&addr, tcp_enabled))
+        .then_some((addr, kind, proven))
+}
+
+/// Filter a peer's identify-reported listen addresses down to cacheable
+/// dial targets, tagged `Listen` (direct) or `Circuit`. Loopback only when
+/// the peer is on this host (`same_host`). At most [`MAX_IDENTIFY_ADDRS`].
+fn cacheable_listen_addrs(
+    listen_addrs: &[libp2p::Multiaddr],
+    peer: &libp2p::PeerId,
+    same_host: bool,
+    tcp_enabled: bool,
+) -> Vec<libp2p::Multiaddr> {
+    let mut out: Vec<libp2p::Multiaddr> = Vec::new();
+    for a in listen_addrs {
+        // A trailing /p2p/ naming someone else is not this peer's address.
+        if !crate::peer_addrs::is_circuit_addr(a)
+            && let Some(libp2p::multiaddr::Protocol::P2p(id)) = a.iter().last()
+            && id != *peer
+        {
+            continue;
+        }
+        let a = strip_trailing_p2p(a.clone());
+        if crate::peer_addrs::is_cacheable_addr(&a, same_host)
+            && uses_native_transport(&a, tcp_enabled)
+            && !out.contains(&a)
+        {
+            out.push(a);
+        }
+        if out.len() >= MAX_IDENTIFY_ADDRS {
+            break;
+        }
+    }
+    out
+}
+
+/// Listener family (`quic4`, `quic6`, `tcp4`, `tcp6`) and port of a local
+/// listen address, for the stable-port memory. `None` for circuits and
+/// anything that isn't plain IP + UDP/QUIC or TCP.
+fn listen_family_and_port(addr: &libp2p::Multiaddr) -> Option<(&'static str, u16)> {
+    use libp2p::multiaddr::Protocol;
+    let mut it = addr.iter();
+    let v6 = match it.next()? {
+        Protocol::Ip4(_) => false,
+        Protocol::Ip6(_) => true,
+        _ => return None,
+    };
+    let fam = match (it.next()?, it.next()) {
+        (Protocol::Udp(p), Some(Protocol::QuicV1)) => (if v6 { "quic6" } else { "quic4" }, p),
+        (Protocol::Tcp(p), None) => (if v6 { "tcp6" } else { "tcp4" }, p),
+        _ => return None,
+    };
+    if it.next().is_some() {
+        return None;
+    }
+    Some(fam)
 }
 
 /// Whether a multiaddr is a circuit-relay path (`/.../p2p-circuit/...`), i.e.
@@ -958,6 +1109,10 @@ async fn run_engine(
         dialing_peers: std::collections::HashSet::new(),
         wanted_peers: HashMap::new(),
         deferred_circuit_predials: Vec::new(),
+        learned_listen_addrs: HashMap::new(),
+        member_peers: std::collections::HashSet::new(),
+        saved_listen_ports: HashMap::new(),
+        listen_port_fallbacks: std::collections::HashSet::new(),
         last_presence_announce: None,
         sync_timeout_strikes: HashMap::new(),
         pending_rendezvous_dials: VecDeque::new(),
@@ -1295,6 +1450,26 @@ struct EngineRunner {
     /// the dial backoff that suppressed the PeerList introduction dial
     /// arriving milliseconds later (N14).
     pub(crate) deferred_circuit_predials: Vec<libp2p::Multiaddr>,
+    /// Listen addresses a peer reported over identify, held in memory until
+    /// that peer proves group membership (a verified sync request or push)
+    /// and only then written to the address cache. Identify is
+    /// unauthenticated, so an arbitrary peer that merely connects must not
+    /// be able to plant dial targets that we would retry on every start.
+    /// Bounded: one entry per connected peer, at most
+    /// `MAX_IDENTIFY_ADDRS` addresses each; dropped on full disconnect.
+    pub(crate) learned_listen_addrs: HashMap<libp2p::PeerId, Vec<libp2p::Multiaddr>>,
+    /// Peers that have proven group membership on their current connection
+    /// (see `persist_learned_addrs`). Their identify updates go straight to
+    /// the address cache, and each gets one identify push from us when it
+    /// first proves membership. Cleared on full disconnect.
+    pub(crate) member_peers: std::collections::HashSet<libp2p::PeerId>,
+    /// Listener port last saved per family (`quic4`, `quic6`, `tcp4`,
+    /// `tcp6`), so the engine persists a port only when it changes. See
+    /// `EngineConfig::stable_listen_port`.
+    pub(crate) saved_listen_ports: HashMap<&'static str, u16>,
+    /// Listener families whose preferred port was taken at startup, so they
+    /// run on a random port that must NOT replace the saved one.
+    pub(crate) listen_port_fallbacks: std::collections::HashSet<&'static str>,
     /// When presence was last announced to the relay — throttles the
     /// reconnect sweep's isolation re-announce.
     pub(crate) last_presence_announce: Option<tokio::time::Instant>,
@@ -1561,29 +1736,108 @@ impl EngineRunner {
     #[cfg(not(target_os = "ios"))]
     fn reconcile_quic_listeners(&mut self) {}
 
-    /// Listen on the unspecified QUIC address(es): `/ip4/0.0.0.0/udp/0/quic-v1`
-    /// always, plus `/ip6/::/udp/0/quic-v1` when IPv6 is enabled. This is the
-    /// default bind strategy on every platform except iOS's concrete-interface
-    /// bind (#72); iOS also falls back to it when the experimental
-    /// `ios_unspecified_quic_bind` toggle selects the unspecified arm for the
-    /// on-device A/B verdict (#73) — shared here so the two call sites can't
-    /// drift apart. A v4 listen failure is fatal (propagated, matching the
-    /// pre-existing non-iOS behavior this was extracted from); a v6 failure is
-    /// logged and non-fatal since dual-stack is a bonus, not a requirement.
+    /// Listen on the unspecified QUIC address(es): `/ip4/0.0.0.0/udp/<port>/quic-v1`
+    /// always, plus `/ip6/::/udp/<port>/quic-v1` when IPv6 is enabled. This is the default bind strategy
+    /// on every platform except iOS's concrete-interface bind (#72); iOS also
+    /// falls back to it when the experimental `ios_unspecified_quic_bind`
+    /// toggle selects the unspecified arm for the on-device A/B verdict (#73)
+    /// — shared here so the two call sites can't drift apart. A v4 QUIC listen
+    /// failure is fatal (propagated, matching the pre-existing non-iOS
+    /// behavior this was extracted from); a v6 failure is logged and
+    /// non-fatal since dual-stack is a bonus, not a requirement.
+    ///
+    /// The port is the one from [`Self::preferred_listen_port`] (fixed,
+    /// saved from the last run, or 0); a taken port falls back to 0.
     fn listen_quic_unspecified(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let (v4_quic, v6_quic) = ("/ip4/0.0.0.0/udp/0/quic-v1", "/ip6/::/udp/0/quic-v1");
-
-        tracing::info!("DIAG calling listen_on(QUIC)={v4_quic}");
+        use libp2p::multiaddr::Protocol;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let quic4 = |port: u16| {
+            libp2p::Multiaddr::empty()
+                .with(Protocol::Ip4(Ipv4Addr::UNSPECIFIED))
+                .with(Protocol::Udp(port))
+                .with(Protocol::QuicV1)
+        };
+        let quic6 = |port: u16| {
+            libp2p::Multiaddr::empty()
+                .with(Protocol::Ip6(Ipv6Addr::UNSPECIFIED))
+                .with(Protocol::Udp(port))
+                .with(Protocol::QuicV1)
+        };
         let t1 = std::time::Instant::now();
-        self.swarm.listen_on(v4_quic.parse().unwrap())?;
-        tracing::info!("DIAG listen_on(QUIC) returned in {:?}", t1.elapsed());
+        self.listen_with_port_fallback("quic4", quic4)?;
+        tracing::info!("DIAG listen_on(QUIC v4) returned in {:?}", t1.elapsed());
 
         if self.config.ipv6
-            && let Err(e) = self.swarm.listen_on(v6_quic.parse().unwrap())
+            && let Err(e) = self.listen_with_port_fallback("quic6", quic6)
         {
-            tracing::warn!("QUIC IPv6 listen failed (non-fatal): {e}");
+            tracing::warn!("QUIC IPv6 listen failed (non-fatal; no IPv6 on this host?): {e}");
         }
         Ok(())
+    }
+
+    /// Port to try first for listener `family` (`quic4`, `quic6`, `tcp4`,
+    /// `tcp6`): the configured fixed port, else the port saved from the last
+    /// run when `stable_listen_port` is on, else 0 (random).
+    fn preferred_listen_port(&self, family: &str) -> u16 {
+        if let Some(port) = self.config.listen_port {
+            return port;
+        }
+        if self.config.stable_listen_port {
+            return self.saved_listen_ports.get(family).copied().unwrap_or(0);
+        }
+        0
+    }
+
+    /// `listen_on(make(preferred port))`, retrying once on a random port if
+    /// the preferred one can't be bound (taken by another process, or by a
+    /// second engine on the same database).
+    fn listen_with_port_fallback(
+        &mut self,
+        family: &str,
+        make: impl Fn(u16) -> libp2p::Multiaddr,
+    ) -> Result<libp2p::core::transport::ListenerId, Box<dyn std::error::Error + Send + Sync>> {
+        let port = self.preferred_listen_port(family);
+        let addr = make(port);
+        tracing::info!("DIAG calling listen_on={addr}");
+        match self.swarm.listen_on(addr.clone()) {
+            Ok(id) => Ok(id),
+            Err(e) if port != 0 => {
+                tracing::warn!("listen on {addr} failed ({e}); falling back to a random port");
+                // Keep the saved port: the usual cause is a second engine on
+                // the same database (or a socket of a just-stopped one not
+                // yet released), and the next start should try it again
+                // rather than adopt this one-off random port.
+                if let Some(family) = listen_family_and_port(&addr).map(|(f, _)| f) {
+                    self.listen_port_fallbacks.insert(family);
+                }
+                Ok(self.swarm.listen_on(make(0))?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Remember the port of a new (non-circuit) listen address so the next
+    /// start re-binds it. See [`EngineConfig::stable_listen_port`].
+    fn persist_listen_port(&mut self, address: &libp2p::Multiaddr) {
+        if !self.config.stable_listen_port || self.config.listen_port.is_some() {
+            return;
+        }
+        let Some((family, port)) = listen_family_and_port(address) else {
+            return;
+        };
+        if port == 0
+            || self.saved_listen_ports.get(family) == Some(&port)
+            || self.listen_port_fallbacks.contains(family)
+        {
+            return;
+        }
+        self.saved_listen_ports.insert(family, port);
+        let db = self.default_group().db.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::peer_addrs::save_listen_port(&db, family, port).await {
+                tracing::debug!("saving listen port {family}={port} failed: {e}");
+            }
+        });
     }
 
     /// Rebuild the full network status snapshot from internal state.
@@ -1951,7 +2205,14 @@ impl EngineRunner {
         // exists (an outbound circuit dial needs our relay leg only, not
         // our reservation). One-shot: later relay reconnects find this
         // empty; the reconnect sweep owns retries from then on.
+        // Only circuits through THIS relay: a circuit through another relay
+        // would be canceled locally (we hold no connection to it) and only
+        // inflate that peer's dial backoff. The sweep still has them in
+        // `wanted_peers` for when their relay is the connected one.
         for addr in std::mem::take(&mut self.deferred_circuit_predials) {
+            if crate::peer_addrs::circuit_relay_peer(&addr) != Some(peer_id) {
+                continue;
+            }
             match self.swarm.dial(addr.clone()) {
                 Ok(()) => {
                     self.diagnostics
@@ -2161,6 +2422,8 @@ impl EngineRunner {
         // peer. Re-attempts only make sense while the relay-circuit
         // connection is still alive (DCUtR coordinates through it).
         self.dcutr_retries.remove(&peer_id);
+        self.learned_listen_addrs.remove(&peer_id);
+        self.member_peers.remove(&peer_id);
 
         // Clear the path classification on a *full* disconnect so a later
         // reconnect can re-establish via whatever path wins (including the
@@ -2342,6 +2605,21 @@ impl EngineRunner {
                     "builder config"
                 }
             );
+        }
+
+        // Stable listen ports: re-bind last run's ports so peers that cached
+        // our listen addresses can still dial them after we restart.
+        if self.config.stable_listen_port && self.config.listen_port.is_none() {
+            let db = self.default_group().db.clone();
+            for family in ["quic4", "quic6", "tcp4", "tcp6"] {
+                match crate::peer_addrs::load_listen_port(&db, family).await {
+                    Ok(Some(port)) => {
+                        self.saved_listen_ports.insert(family, port);
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::debug!("loading saved {family} listen port failed: {e}"),
+                }
+            }
         }
 
         // QUIC-only listeners. See `build_swarm` for the rationale.
@@ -3260,6 +3538,7 @@ impl EngineRunner {
                         self.rendezvous_register(rv_peer_id);
                     }
                 } else {
+                    self.persist_listen_port(&address);
                     // Non-circuit address (new network interface) — reconnect relay if
                     // needed. `try_dial_relay` is idempotent, so the typical Android
                     // pattern of 3 QUIC bind events firing back-to-back during
@@ -3282,6 +3561,29 @@ impl EngineRunner {
                 identify::Event::Received { peer_id, info, .. },
             )) => {
                 tracing::info!("Received identify info: {:?}", info.protocol_version);
+                // Remember the peer's listen addresses for the address cache.
+                // Held until the peer proves group membership; see
+                // `learned_listen_addrs` / `persist_learned_addrs`.
+                if !self.infrastructure_peers.contains(&peer_id) && peer_id != self.local_peer_id {
+                    let same_host = self.peers.get(&peer_id).is_some_and(|a| {
+                        crate::peer_addrs::addr_scope(a)
+                            == Some(crate::peer_addrs::AddrScope::Loopback)
+                    });
+                    let addrs = cacheable_listen_addrs(
+                        &info.listen_addrs,
+                        &peer_id,
+                        same_host,
+                        self.config.tcp_enabled,
+                    );
+                    if addrs.is_empty() {
+                        self.learned_listen_addrs.remove(&peer_id);
+                    } else {
+                        self.learned_listen_addrs.insert(peer_id, addrs);
+                        if self.member_peers.contains(&peer_id) {
+                            self.persist_learned_addrs(peer_id);
+                        }
+                    }
+                }
                 // Version-negotiation diagnostic: if a peer we'd otherwise try to
                 // sync with advertises none of our sync-protocol ladder rungs, its
                 // version-vector requests will silently fail. Surface that as a
@@ -3486,19 +3788,31 @@ impl EngineRunner {
                         }
                     }
 
-                    // Cache this (peer_id, multiaddr) so the next cold start
+                    // Cache this connection's address so the next cold start
                     // can dial it directly before discovery (#29). Skip the
-                    // relay so the cache stays a sync-peer set.
-                    let db = self.default_group().db.clone();
-                    let peer_str = peer_id.to_string();
-                    let addr_str = endpoint.get_remote_address().to_string();
-                    tokio::spawn(async move {
-                        if let Err(e) =
-                            crate::peer_addrs::record_success(&db, &peer_str, &addr_str).await
-                        {
-                            tracing::debug!("peer_addrs::record_success failed: {e}");
-                        }
-                    });
+                    // relay so the cache stays a sync-peer set. Tagged by
+                    // provenance: an address we dialed is proven, the source
+                    // of an inbound connection is only observed, and an
+                    // inbound circuit has no dialable remote address at all.
+                    // The peer's own listen addresses come from identify.
+                    if let Some((addr, kind, proven)) =
+                        endpoint_cache_entry(&endpoint, self.config.tcp_enabled)
+                    {
+                        let db = self.default_group().db.clone();
+                        let peer_str = peer_id.to_string();
+                        tokio::spawn(async move {
+                            if let Err(e) = crate::peer_addrs::record_learned(
+                                &db,
+                                &peer_str,
+                                &[(addr, kind)],
+                                proven,
+                            )
+                            .await
+                            {
+                                tracing::debug!("peer_addrs::record_learned failed: {e}");
+                            }
+                        });
+                    }
                 }
                 self.handle_connection_established(peer_id, &endpoint).await;
             }
@@ -4000,6 +4314,142 @@ mod tests {
     /// address alone marked inbound circuits as direct: relay-cost meters
     /// undercounted, `peer_via_relay` flipped to false with no direct path,
     /// and demotion closed a peer's only working circuit.
+    #[test]
+    fn listen_family_and_port_parses_plain_listeners_only() {
+        let f = |s: &str| listen_family_and_port(&s.parse().unwrap());
+        assert_eq!(f("/ip4/0.0.0.0/udp/4001/quic-v1"), Some(("quic4", 4001)));
+        assert_eq!(f("/ip6/::1/udp/4002/quic-v1"), Some(("quic6", 4002)));
+        assert_eq!(f("/ip4/10.0.0.1/tcp/4003"), Some(("tcp4", 4003)));
+        assert_eq!(f("/ip6/::/tcp/4004"), Some(("tcp6", 4004)));
+        assert_eq!(f("/ip4/10.0.0.1/udp/4001/quic-v1/webtransport"), None);
+        assert_eq!(
+            f(
+                "/ip4/10.0.0.2/udp/4001/quic-v1/p2p/12D3KooWMeYERaoc69hRBQvoM2K7ySw4apKRy5wmPQDGTsAaJYNG/p2p-circuit"
+            ),
+            None
+        );
+        assert_eq!(f("/dns4/example.com/tcp/1"), None);
+    }
+
+    #[test]
+    fn native_transport_filter() {
+        let ok = |s: &str, tcp| uses_native_transport(&s.parse().unwrap(), tcp);
+        assert!(ok("/ip4/1.2.3.4/udp/1/quic-v1", false));
+        assert!(ok(
+            "/ip6/2606:4700::1/udp/1/quic-v1/p2p/12D3KooWMeYERaoc69hRBQvoM2K7ySw4apKRy5wmPQDGTsAaJYNG",
+            false
+        ));
+        assert!(!ok("/ip4/1.2.3.4/tcp/1", false));
+        assert!(ok("/ip4/1.2.3.4/tcp/1", true));
+        assert!(!ok("/ip4/1.2.3.4/tcp/1/ws", true));
+        assert!(!ok("/ip4/1.2.3.4/udp/1/quic", true));
+        assert!(!ok("/ip4/1.2.3.4/udp/1/quic-v1/webtransport", true));
+        assert!(ok(
+            "/ip4/1.2.3.4/udp/1/quic-v1/p2p/12D3KooWMeYERaoc69hRBQvoM2K7ySw4apKRy5wmPQDGTsAaJYNG/p2p-circuit/p2p/12D3KooWHpxvvVtDfFF5B7FfZ6R1FCW6svfZgKfSG63kWhpv2pn6",
+            false
+        ));
+        assert!(!ok(
+            "/p2p/12D3KooWHpxvvVtDfFF5B7FfZ6R1FCW6svfZgKfSG63kWhpv2pn6",
+            true
+        ));
+    }
+
+    #[test]
+    fn endpoint_cache_entry_tags_by_provenance() {
+        use crate::peer_addrs::AddrKind;
+        let dest = "12D3KooWHpxvvVtDfFF5B7FfZ6R1FCW6svfZgKfSG63kWhpv2pn6";
+        let dialer = libp2p::core::ConnectedPoint::Dialer {
+            address: format!("/ip4/8.8.8.8/udp/4001/quic-v1/p2p/{dest}")
+                .parse()
+                .unwrap(),
+            role_override: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        };
+        assert_eq!(
+            endpoint_cache_entry(&dialer, false),
+            Some((
+                "/ip4/8.8.8.8/udp/4001/quic-v1".parse().unwrap(),
+                AddrKind::Dialed,
+                true
+            )),
+            "dialed address is proven and loses its /p2p suffix"
+        );
+        let inbound = libp2p::core::ConnectedPoint::Listener {
+            local_addr: "/ip4/172.19.0.3/udp/33390/quic-v1".parse().unwrap(),
+            send_back_addr: "/ip4/172.19.0.4/udp/38860/quic-v1".parse().unwrap(),
+        };
+        assert_eq!(
+            endpoint_cache_entry(&inbound, false).map(|(_, k, p)| (k, p)),
+            Some((AddrKind::Observed, false))
+        );
+        let inbound_circuit = libp2p::core::ConnectedPoint::Listener {
+            local_addr: "/ip4/172.19.0.2/udp/4001/quic-v1/p2p/12D3KooWMeYERaoc69hRBQvoM2K7ySw4apKRy5wmPQDGTsAaJYNG/p2p-circuit"
+                .parse()
+                .unwrap(),
+            send_back_addr: format!("/p2p/{dest}").parse().unwrap(),
+        };
+        assert_eq!(endpoint_cache_entry(&inbound_circuit, false), None);
+        let outbound_circuit = libp2p::core::ConnectedPoint::Dialer {
+            address: format!(
+                "/ip4/172.19.0.2/udp/4001/quic-v1/p2p/12D3KooWMeYERaoc69hRBQvoM2K7ySw4apKRy5wmPQDGTsAaJYNG/p2p-circuit/p2p/{dest}"
+            )
+            .parse()
+            .unwrap(),
+            role_override: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        };
+        assert_eq!(
+            endpoint_cache_entry(&outbound_circuit, false).map(|(_, k, p)| (k, p)),
+            Some((AddrKind::Circuit, true))
+        );
+    }
+
+    #[test]
+    fn identify_listen_addrs_filtered() {
+        let peer: libp2p::PeerId = "12D3KooWHpxvvVtDfFF5B7FfZ6R1FCW6svfZgKfSG63kWhpv2pn6"
+            .parse()
+            .unwrap();
+        let other = "12D3KooWMeYERaoc69hRBQvoM2K7ySw4apKRy5wmPQDGTsAaJYNG";
+        let addrs: Vec<libp2p::Multiaddr> = [
+            "/ip4/127.0.0.1/udp/4001/quic-v1".to_string(),
+            "/ip6/::1/udp/4001/quic-v1".to_string(),
+            "/ip4/192.168.1.5/udp/4001/quic-v1".to_string(),
+            "/ip6/fe80::1/udp/4001/quic-v1".to_string(),
+            "/ip6/2606:4700::1/udp/4001/quic-v1".to_string(),
+            format!("/ip6/2606:4700::1/udp/4001/quic-v1/p2p/{peer}"), // dup after strip
+            format!("/ip4/9.9.9.9/udp/1/quic-v1/p2p/{other}"),        // someone else's
+            "/ip4/1.2.3.4/tcp/4001".to_string(),                      // tcp disabled
+            format!("/ip4/5.5.5.5/udp/4001/quic-v1/p2p/{other}/p2p-circuit"),
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let got: Vec<String> = cacheable_listen_addrs(&addrs, &peer, false, false)
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "/ip4/192.168.1.5/udp/4001/quic-v1".to_string(),
+                "/ip6/2606:4700::1/udp/4001/quic-v1".to_string(),
+                format!("/ip4/5.5.5.5/udp/4001/quic-v1/p2p/{other}/p2p-circuit"),
+            ]
+        );
+        // Same host: loopback (v4 and v6) is kept.
+        let same_host = cacheable_listen_addrs(&addrs, &peer, true, false);
+        assert!(
+            same_host
+                .iter()
+                .any(|a| a.to_string() == "/ip6/::1/udp/4001/quic-v1")
+        );
+        assert!(
+            same_host
+                .iter()
+                .any(|a| a.to_string() == "/ip4/127.0.0.1/udp/4001/quic-v1")
+        );
+    }
+
     #[test]
     fn endpoint_is_relayed_recognizes_inbound_circuits() {
         let circuit_listen: libp2p::Multiaddr =

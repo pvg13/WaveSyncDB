@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Added
+
+- **Peers that met before reconnect without the relay or LAN discovery
+  (M2).** The peer-address cache (`_wavesync_peer_addrs`) used to hold only
+  each connection's remote endpoint: a circuit through the relay, or an
+  inbound source address. And every start bound a new random port, so once
+  both peers had restarted, every cached address was stale. Two peers that
+  synced yesterday could not find each other today with the relay down.
+  Now:
+  - the cache also learns each peer's identify-reported listen addresses,
+    once the peer has proven group membership (a verified sync request or
+    push). Each row is tagged `dialed` / `listen` / `observed` / `circuit`
+    (old rows read as `legacy`), with at most 8 per peer;
+  - the startup pre-dial and the reconnect sweep dial direct addresses
+    first (global, then LAN), and circuits only through the relay we are
+    connected to;
+  - the engine re-binds the listen ports of its previous run (saved in
+    `_wavesync_meta`) and falls back to a random port if they are taken.
+
+  New builder options: `with_stable_listen_port(bool)` (default `true`) and
+  `with_listen_port(u16)` (a fixed port for hosts with a firewall rule or
+  port forward). New `peer_addrs` API: `AddrKind`, `AddrScope`,
+  `RankedAddr`, `record_learned`, `load_ranked`, `prune_peer`,
+  `addr_scope`, `addr_rank`, `is_cacheable_addr`, `is_circuit_addr`,
+  `circuit_relay_peer`, `load_listen_port`, `save_listen_port`,
+  `MAX_ADDRS_PER_PEER`. No wire change. The table gains a `kind` column
+  (added idempotently; older binaries keep working on a migrated
+  database).
+
 ## v0.10.1 — 19/12/2026
 
 Crate versions: `wavesyncdb` 0.10.1, `wavesync_relay` 0.5.0,

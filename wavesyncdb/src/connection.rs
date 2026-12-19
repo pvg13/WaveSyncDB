@@ -2009,6 +2009,10 @@ pub struct WaveSyncDbBuilder {
     change_channel_capacity: usize,
     tombstone_retention: Option<Option<std::time::Duration>>,
     ios_unspecified_quic_bind: bool,
+    /// Fixed listen port; see `with_listen_port`.
+    listen_port: Option<u16>,
+    /// Re-bind last run's listen port; see `with_stable_listen_port`.
+    stable_listen_port: bool,
     /// Relay-mailbox participation (append-on-write + drain-on-wake).
     /// Default `true`; see `without_relay_mailbox`.
     mailbox_enabled: bool,
@@ -2060,6 +2064,8 @@ impl WaveSyncDbBuilder {
             change_channel_capacity: 1024,
             tombstone_retention: None,
             ios_unspecified_quic_bind: defaults.ios_unspecified_quic_bind,
+            listen_port: defaults.listen_port,
+            stable_listen_port: defaults.stable_listen_port,
             mailbox_enabled: defaults.mailbox_enabled,
             mailbox_append_after: defaults.mailbox_append_after,
             remote_apply_queue_capacity: defaults.remote_apply_queue_capacity,
@@ -2190,6 +2196,32 @@ impl WaveSyncDbBuilder {
     /// a rebuild (checked in addition to this flag at engine start).
     pub fn with_ios_unspecified_quic_bind(mut self, enabled: bool) -> Self {
         self.ios_unspecified_quic_bind = enabled;
+        self
+    }
+
+    /// Listen on a fixed local port (QUIC, and TCP when enabled; IPv4 and
+    /// IPv6). Default: unset, see [`Self::with_stable_listen_port`].
+    ///
+    /// Use it on a desktop or server that has a firewall rule or a router
+    /// port forward for the engine, so peers can reach it directly without
+    /// the relay. If the port is taken at startup the engine logs a warning
+    /// and falls back to a random port rather than failing.
+    pub fn with_listen_port(mut self, port: u16) -> Self {
+        self.listen_port = Some(port);
+        self
+    }
+
+    /// Re-bind the port this database's engine listened on last time.
+    /// Default: `true`.
+    ///
+    /// Peers remember each other's listen addresses on disk and dial them at
+    /// the next start, which is how two peers that met before find each
+    /// other again with no relay and no LAN discovery. That only works if
+    /// the port is still the same after a restart. If the saved port is
+    /// taken, the engine uses a random one and remembers that instead.
+    /// Ignored when [`Self::with_listen_port`] is set.
+    pub fn with_stable_listen_port(mut self, enabled: bool) -> Self {
+        self.stable_listen_port = enabled;
         self
     }
 
@@ -2678,6 +2710,8 @@ impl WaveSyncDbBuilder {
             circuit_max_duration: self.circuit_max_duration,
             tcp_enabled: self.tcp_enabled,
             ios_unspecified_quic_bind: self.ios_unspecified_quic_bind,
+            listen_port: self.listen_port,
+            stable_listen_port: self.stable_listen_port,
             mailbox_enabled: self.mailbox_enabled,
             mailbox_append_after: self.mailbox_append_after,
             remote_apply_queue_capacity: self.remote_apply_queue_capacity,

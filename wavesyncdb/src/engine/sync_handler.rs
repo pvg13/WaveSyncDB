@@ -563,6 +563,11 @@ impl EngineRunner {
             }
         }
 
+        // The request passed this group's checks (HMAC when keyed): the
+        // peer is a member, so its identify-reported listen addresses may
+        // now enter the address cache.
+        self.persist_learned_addrs(peer);
+
         // NOTE: Do NOT update peer_db_versions here. The peer's
         // reported db_version tells us what THEY have, but we haven't
         // received their data yet. peer_db_versions is only updated in
@@ -789,6 +794,9 @@ impl EngineRunner {
                 }
             }
         }
+
+        // Passed this group's checks: see `persist_learned_addrs`.
+        self.persist_learned_addrs(peer);
 
         tracing::info!(
             n_changes = changeset.changes.len(),
