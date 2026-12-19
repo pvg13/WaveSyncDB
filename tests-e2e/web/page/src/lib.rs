@@ -62,6 +62,22 @@ fn resolve_group(user_topic: &str) -> Option<WebGroupHandle> {
     Some(handle)
 }
 
+/// Route the engine's `tracing` output to the browser console (picked up by
+/// the orchestrator's console pipe). Called by `index.html` when the page URL
+/// carries `?log=1`. `filter` is an `EnvFilter` directive string.
+#[wasm_bindgen]
+pub fn e2e_enable_logs(filter: String) {
+    use tracing_subscriber::prelude::*;
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(tracing_web::MakeWebConsoleWriter::new());
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new(filter))
+        .with(fmt)
+        .try_init();
+}
+
 /// Connect to the relay and register the `e2e_items` table.
 ///
 /// Parameter order mirrors `WebSyncClient::connect_via_relay_with_config`
@@ -209,11 +225,51 @@ pub fn e2e_force_resync() -> Result<(), JsValue> {
     Ok(())
 }
 
+/// Dial a peer at an explicit multiaddr (`WebSyncClient::dial_peer`) — the
+/// relay-free bootstrap path.
+#[wasm_bindgen]
+pub fn e2e_dial_peer(addr: String) -> Result<(), JsValue> {
+    let client = CLIENT
+        .with(|c| c.borrow().clone())
+        .ok_or_else(|| JsValue::from_str("not initialized"))?;
+    client
+        .dial_peer(&addr)
+        .map_err(|e| JsValue::from_str(&format!("{e}")))
+}
+
+/// Cached peer addresses in the default store (diagnostics + assertions):
+/// JSON array of `{ "peerId", "multiaddr", "failCount" }`.
+#[wasm_bindgen]
+pub async fn e2e_peer_addrs() -> Result<String, JsValue> {
+    let client = CLIENT
+        .with(|c| c.borrow().clone())
+        .ok_or_else(|| JsValue::from_str("not initialized"))?;
+    let store = client
+        .store()
+        .ok_or_else(|| JsValue::from_str("client has no persistent store"))?;
+    let addrs = store
+        .load_recent_peer_addresses(u64::MAX / 2, u32::MAX)
+        .await
+        .map_err(|e| JsValue::from_str(&format!("{e}")))?;
+    let arr: Vec<serde_json::Value> = addrs
+        .into_iter()
+        .map(|a| {
+            serde_json::json!({
+                "peerId": a.peer_id,
+                "multiaddr": a.multiaddr,
+                "failCount": a.fail_count,
+            })
+        })
+        .collect();
+    Ok(serde_json::Value::Array(arr).to_string())
+}
+
 /// JSON snapshot of the current engine status. Shape:
 /// `{ "initialized": bool, "localReady": bool, "relayConnected": bool,
 ///    "connectedPeers": number, "reconnectAttempts": number,
 ///    "localPeerId": string, "relayPeerId": string|null,
-///    "joinedTopics": string[] }`.
+///    "joinedTopics": string[], "connectedPeerIds": string[],
+///    "directPeerIds": string[] }`.
 #[wasm_bindgen]
 pub fn e2e_status() -> String {
     let client = CLIENT.with(|c| c.borrow().clone());
@@ -230,6 +286,8 @@ pub fn e2e_status() -> String {
                 "localPeerId": s.local_peer_id,
                 "relayPeerId": s.relay_peer_id,
                 "joinedTopics": s.joined_topics,
+                "connectedPeerIds": s.connected_peer_ids,
+                "directPeerIds": s.direct_peer_ids,
             })
             .to_string()
         }

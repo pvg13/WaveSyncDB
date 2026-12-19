@@ -24,6 +24,8 @@ import {
   scenarioRelayRestart,
   scenarioMultiGroup,
   scenarioReloadRejoin,
+  scenarioDirectWithRelay,
+  scenarioRelayDown,
 } from './e2e.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -34,6 +36,9 @@ const PAGE_DIR = join(__dirname, 'page');
 const TCP_PORT = 41100;
 const WS_PORT = 41101;
 const HTTP_PORT = 41199;
+// UDP port of the native peer's WebRTC-direct browser listener (M2 Phase 4).
+// Fixed so the browser's cached certhash address survives a native restart.
+const BROWSER_LISTEN_PORT = 41150;
 const TOPIC = 'wavesync-e2e';
 const PASSPHRASE = 'e2e-pass';
 const STORE_NAME = 'e2e-browser';
@@ -273,6 +278,12 @@ function makeNativeController(relayDialAddr) {
   const dbDir = mkdtempSync(join(tmpdir(), 'wavesync-e2e-native-'));
   const dbPath = join(dbDir, 'native.db');
   let child = null;
+  // `BROWSER_ADDR <multiaddr>` lines printed before READY (one per interface).
+  let browserAddrs = [];
+  // Scenarios A-D run WITHOUT the browser listener, so they keep covering the
+  // relay-circuit path (the only path to a native peer behind NAT) and the
+  // listener-off configuration. Scenarios E/F switch it on and restart.
+  let browserListener = false;
 
   async function start() {
     const { cmd, args } = binOrCargo('web_e2e_peer', [
@@ -295,11 +306,20 @@ function makeNativeController(relayDialAddr) {
         // `e2e_group_items` for scenarios C/D.
         GROUP2_TOPIC,
         GROUP2_PASS,
+        ...(browserListener ? { BROWSER_LISTEN_PORT: String(BROWSER_LISTEN_PORT) } : {}),
         RUST_LOG: process.env.RUST_LOG || 'info',
       },
     });
     pipeOutput(child, 'native');
+    const seen = [];
+    child.stdout.on('data', (buf) => {
+      for (const line of buf.toString().split('\n')) {
+        const m = line.trim().match(/^BROWSER_ADDR (\S+)$/);
+        if (m) seen.push(m[1]);
+      }
+    });
     await waitForLine(child, 'native', (line) => line.trim() === 'READY', 120000);
+    browserAddrs = seen;
   }
 
   async function kill() {
@@ -323,7 +343,24 @@ function makeNativeController(relayDialAddr) {
     await start();
   }
 
-  return { start, restart };
+  return {
+    start,
+    restart,
+    enableBrowserListener() {
+      browserListener = true;
+    },
+    get browserAddrs() {
+      return browserAddrs;
+    },
+    // Loopback browser-listener address: what a page on this host dials.
+    get loopbackBrowserAddr() {
+      return browserAddrs.find((a) => a.startsWith('/ip4/127.0.0.1/'));
+    },
+    get peerId() {
+      const a = browserAddrs[0];
+      return a ? a.slice(a.lastIndexOf('/p2p/') + 5) : null;
+    },
+  };
 }
 
 const MIME = {
@@ -370,7 +407,11 @@ async function openPage(browser) {
   const page = await browser.newPage();
   page.on('console', (msg) => process.stdout.write(`[page] ${msg.text()}\n`));
   page.on('pageerror', (err) => process.stdout.write(`[page-error] ${err.message}\n`));
-  await page.goto(`http://127.0.0.1:${HTTP_PORT}/index.html`, { waitUntil: 'load' });
+  // `E2E_PAGE_LOG=<filter>` (e.g. `info` or `wavesyncdb=debug`) mirrors the
+  // engine's tracing output into the console pipe above.
+  const log = process.env.E2E_PAGE_LOG;
+  const query = log ? `?log=${encodeURIComponent(log)}` : '';
+  await page.goto(`http://127.0.0.1:${HTTP_PORT}/index.html${query}`, { waitUntil: 'load' });
   await page.waitForFunction('window.e2eReady === true', { timeout: 30000 });
   return page;
 }
@@ -481,6 +522,48 @@ async function runScenariosCD(relayCtl) {
   return durations;
 }
 
+// Scenarios E + F (M2 Phase 4): browser <-> native over WebRTC-direct. E runs
+// with the relay up and asserts the connection ends up direct; F kills the
+// relay and asserts sync continues (cached address after a reload, and a fresh
+// store bootstrapped with the native peer's address). Runs last: it leaves the
+// relay dead.
+async function runScenariosEF(relayCtl, nativeCtl) {
+  const browser = await launchBrowser();
+  const durations = {};
+  try {
+    process.stdout.write('[orch] restarting native peer with the browser listener on...\n');
+    nativeCtl.enableBrowserListener();
+    await nativeCtl.restart();
+    const page = await openPage(browser);
+    if (!nativeCtl.peerId || !nativeCtl.loopbackBrowserAddr) {
+      throw new Error(`native peer printed no loopback BROWSER_ADDR: ${JSON.stringify(nativeCtl.browserAddrs)}`);
+    }
+    const cfg = {
+      relayAddr: relayCtl.browserAddr,
+      topic: TOPIC,
+      passphrase: PASSPHRASE,
+      store: 'e2e-store-e',
+      freshStore: 'e2e-store-f',
+      nativePeerId: nativeCtl.peerId,
+      nativeBrowserAddr: nativeCtl.loopbackBrowserAddr,
+    };
+    process.stdout.write('[orch] running scenario E (direct browser<->native, relay up)...\n');
+    let t0 = Date.now();
+    await scenarioDirectWithRelay(page, cfg);
+    durations.direct = Date.now() - t0;
+    process.stdout.write(`[orch] scenario E passed in ${(durations.direct / 1000).toFixed(1)}s\n`);
+
+    process.stdout.write('[orch] running scenario F (relay down)...\n');
+    t0 = Date.now();
+    await scenarioRelayDown(page, relayCtl, cfg, () => openPage(browser));
+    durations.relayDown = Date.now() - t0;
+    process.stdout.write(`[orch] scenario F passed in ${(durations.relayDown / 1000).toFixed(1)}s\n`);
+  } finally {
+    await browser.close();
+  }
+  return durations;
+}
+
 async function main() {
   let server;
   const relayCtl = makeRelayController();
@@ -496,18 +579,27 @@ async function main() {
     process.stdout.write('[orch] starting static server...\n');
     server = await startStaticServer();
 
-    process.stdout.write('[orch] running boot scenario...\n');
-    await runBootScenario(relayCtl.browserAddr);
-    process.stdout.write('[orch] boot scenario passed\n');
+    // `E2E_ONLY=EF` runs just the browser-direct scenarios (dev iteration).
+    const onlyEF = process.env.E2E_ONLY === 'EF';
+    let durations = { roundTrip: 0, relayRestart: 0 };
+    let cdDurations = { multiGroup: 0, reloadRejoin: 0 };
+    if (!onlyEF) {
+      process.stdout.write('[orch] running boot scenario...\n');
+      await runBootScenario(relayCtl.browserAddr);
+      process.stdout.write('[orch] boot scenario passed\n');
 
-    const durations = await runScenarios(relayCtl, nativeCtl);
-    const cdDurations = await runScenariosCD(relayCtl);
+      durations = await runScenarios(relayCtl, nativeCtl);
+      cdDurations = await runScenariosCD(relayCtl);
+    }
+    const efDurations = await runScenariosEF(relayCtl, nativeCtl);
     process.stdout.write(
       `[orch] all scenarios passed — durations(s): ` +
         `roundTrip=${(durations.roundTrip / 1000).toFixed(1)} ` +
         `relayRestart=${(durations.relayRestart / 1000).toFixed(1)} ` +
         `multiGroup=${(cdDurations.multiGroup / 1000).toFixed(1)} ` +
-        `reloadRejoin=${(cdDurations.reloadRejoin / 1000).toFixed(1)}\n`,
+        `reloadRejoin=${(cdDurations.reloadRejoin / 1000).toFixed(1)} ` +
+        `direct=${(efDurations.direct / 1000).toFixed(1)} ` +
+        `relayDown=${(efDurations.relayDown / 1000).toFixed(1)}\n`,
     );
   } finally {
     if (server) server.close();

@@ -24,6 +24,11 @@
 //! | `DB_PATH`      | yes | filesystem path for the default-group SQLite database |
 //! | `GROUP2_TOPIC` | no  | second-group user topic; joins the group when set |
 //! | `GROUP2_PASS`  | no  | second-group passphrase; joins the group when set |
+//! | `BROWSER_LISTEN_PORT` | no | UDP port for the WebRTC-direct browser listener (`with_browser_listener`) |
+//!
+//! When `BROWSER_LISTEN_PORT` is set, prints one `BROWSER_ADDR <multiaddr>` line
+//! per bound interface (the full `…/webrtc-direct/certhash/…/p2p/<id>` dial
+//! address) before `READY`.
 //!
 //! Prints `READY` on stdout (flushed) once the engine (and the second group,
 //! when configured) is up, so the orchestrator can gate on it.
@@ -172,13 +177,19 @@ async fn main() -> Result<()> {
     let db_path = std::env::var("DB_PATH").context("DB_PATH is required")?;
     let db_url = format!("sqlite://{db_path}?mode=rwc");
 
-    let db = WaveSyncDbBuilder::new(&db_url, &topic)
+    let browser_port: Option<u16> = match std::env::var("BROWSER_LISTEN_PORT") {
+        Ok(v) => Some(v.parse().context("BROWSER_LISTEN_PORT must be a u16")?),
+        Err(_) => None,
+    };
+
+    let mut builder = WaveSyncDbBuilder::new(&db_url, &topic)
         .with_passphrase(&passphrase)
         .with_relay_server(&relay_addr)
-        .with_sync_interval(Duration::from_secs(2))
-        .build()
-        .await
-        .context("build WaveSyncDb")?;
+        .with_sync_interval(Duration::from_secs(2));
+    if let Some(port) = browser_port {
+        builder = builder.with_browser_listener(port);
+    }
+    let db = builder.build().await.context("build WaveSyncDb")?;
 
     db.schema()
         .register(e2e_items::Entity)
@@ -186,14 +197,22 @@ async fn main() -> Result<()> {
         .await
         .context("register e2e_items entity")?;
 
-    // Seed the default-group row.
-    e2e_items::ActiveModel {
-        id: Set("from-native".to_string()),
-        body: Set("hello from native".to_string()),
+    // Seed the default-group row. Idempotent: a restart on the same DB (the
+    // orchestrator's native restarts) finds it already there.
+    if e2e_items::Entity::find_by_id("from-native")
+        .one(&db)
+        .await
+        .context("lookup from-native row")?
+        .is_none()
+    {
+        e2e_items::ActiveModel {
+            id: Set("from-native".to_string()),
+            body: Set("hello from native".to_string()),
+        }
+        .insert(&db)
+        .await
+        .context("seed from-native row")?;
     }
-    .insert(&db)
-    .await
-    .context("seed from-native row")?;
 
     // Second group (multi-group #93): joined only when both env vars are set.
     // Uses the SAME engine (`db.node()`) — one swarm serving two groups.
@@ -216,19 +235,45 @@ async fn main() -> Result<()> {
             .await
             .context("register e2e_group_items into second group")?;
 
-        e2e_group_items::ActiveModel {
-            id: Set("g2-from-native".to_string()),
-            body: Set("hello from native group2".to_string()),
+        if e2e_group_items::Entity::find_by_id("g2-from-native")
+            .one(&group_db)
+            .await
+            .context("lookup g2-from-native row")?
+            .is_none()
+        {
+            e2e_group_items::ActiveModel {
+                id: Set("g2-from-native".to_string()),
+                body: Set("hello from native group2".to_string()),
+            }
+            .insert(&group_db)
+            .await
+            .context("seed g2-from-native row")?;
         }
-        .insert(&group_db)
-        .await
-        .context("seed g2-from-native row")?;
 
         tokio::spawn(async move {
             if let Err(e) = run_group2_echo(group_db).await {
                 eprintln!("group2 echo loop ended with error: {e:#}");
             }
         });
+    }
+
+    if browser_port.is_some() {
+        // The listener binds asynchronously; wait for its addresses.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let addrs = loop {
+            let addrs = db.network_status().browser_listen_addrs;
+            if !addrs.is_empty() || tokio::time::Instant::now() > deadline {
+                break addrs;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        anyhow::ensure!(
+            !addrs.is_empty(),
+            "browser listener never reported an address"
+        );
+        for addr in addrs {
+            println!("BROWSER_ADDR {addr}");
+        }
     }
 
     println!("READY");
