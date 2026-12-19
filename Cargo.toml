@@ -3,6 +3,7 @@ members = [
     "wavesyncdb",
     "wavesyncdb_derive",
     "wavesync_relay",
+    "wavesync_anchor",
     "website",
     "tests-e2e",
     "examples/*",
