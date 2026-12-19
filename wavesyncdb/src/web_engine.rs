@@ -2744,6 +2744,9 @@ async fn run_swarm(
     // entries.
     let mut cached_predial_done = false;
     let mut sync_interval = IntervalStream::new(30_000);
+    // Rotation period the relay-facing ids were last announced for
+    // (`relay_id`). On a new day every group re-announces under the new id.
+    let mut relay_period = crate::relay_id::current_period();
     // Per-peer live connections and whether each is a relay circuit.
     let mut conn_paths: ConnPaths = HashMap::new();
     // Redundant relay circuits to close once a direct connection to the same
@@ -2816,10 +2819,13 @@ async fn run_swarm(
                     "WebSyncClient: sending deferred AnnouncePresence to {peer} (topic={})",
                     group.topic
                 );
-                let req = PushRequest::AnnouncePresence {
-                    topic: group.topic.clone(),
-                };
-                let _ = swarm.behaviour_mut().push.send_request(&peer, req);
+                // The relay sees only the group's rotating relay ids
+                // (yesterday's and today's), never the effective topic.
+                let ids = crate::relay_id::RelayIds::new(group.group_key.as_ref(), &group.topic);
+                for topic in ids.presence_ids(crate::relay_id::current_period()) {
+                    let req = PushRequest::AnnouncePresence { topic };
+                    let _ = swarm.behaviour_mut().push.send_request(&peer, req);
+                }
                 group.announced = true;
             }
         }
@@ -3003,6 +3009,18 @@ async fn run_swarm(
                 direct_tick_due_now = true;
             }
             _ = sync_interval.next() => {
+                let now_period = crate::relay_id::current_period();
+                if now_period != relay_period {
+                    // New UTC day: re-announce every group under the new
+                    // day's relay id.
+                    relay_period = now_period;
+                    for group in groups.values_mut() {
+                        group.announced = false;
+                    }
+                    if relay_connected && let Some(relay) = state.relay_peer_id {
+                        pending_announces.push(relay);
+                    }
+                }
                 for peer in connected.iter().copied().collect::<Vec<_>>() {
                     for group in groups.values() {
                         if is_rejected(&group.rejected_peers, &peer) {
@@ -3636,7 +3654,12 @@ fn handle_push_event(
                     );
                     return;
                 }
-                if !groups.contains_key(&topic) {
+                let now = crate::relay_id::current_period();
+                if !groups.values().any(|g| {
+                    crate::relay_id::RelayIds::new(g.group_key.as_ref(), &g.topic)
+                        .match_id(&topic, now)
+                        .is_some()
+                }) {
                     tracing::debug!(
                         "WebSyncClient: dropping PeerJoined — no local group for topic {topic}"
                     );

@@ -1529,6 +1529,27 @@ impl RunningHarness {
         }
     }
 
+    /// The primary relay container's captured stdout + stderr (its tracing
+    /// logs).
+    pub async fn relay_logs(&self) -> Result<String> {
+        self.relay_logs_of(0).await
+    }
+
+    /// Captured stdout + stderr of relay `i` (`RelaySlot::Relay(i)`: 0 is
+    /// the primary, `1..` the extra relays from `with_extra_relays`).
+    pub async fn relay_logs_of(&self, i: usize) -> Result<String> {
+        let c = if i == 0 {
+            &self.relay
+        } else {
+            self.extra_relays
+                .get(i - 1)
+                .with_context(|| format!("no extra relay {i}"))?
+        };
+        let mut out = c.stdout_to_vec().await.context("read relay stdout")?;
+        out.extend(c.stderr_to_vec().await.context("read relay stderr")?);
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
     /// Read files from inside the relay container by shell glob (e.g.
     /// `/data/mailbox.db*` to cover the SQLite main file plus its WAL)
     /// and return the concatenated raw bytes. Missing globs yield empty
@@ -1758,6 +1779,18 @@ impl RunningPeer {
             .error_for_status()?
             .json::<DiagnosticsSnapshot>()
             .await?)
+    }
+
+    /// Move this peer to a simulated UTC day `days` away from the real one
+    /// (rotating relay ids — the `RELAY_PERIOD_OFFSET_DAYS` test hook).
+    pub async fn set_relay_period_offset(&self, days: i64) -> Result<()> {
+        http_client()
+            .post(format!("{}/relay_period_offset", self.base_url))
+            .json(&serde_json::json!({ "days": days }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 
     /// Trigger a simulated not-killed push wake at this peer (see the test

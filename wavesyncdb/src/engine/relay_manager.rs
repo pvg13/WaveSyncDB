@@ -49,6 +49,41 @@ impl DcutrRetryState {
     }
 }
 
+/// Presence ids (rendezvous namespaces, `AnnouncePresence` topics) of a set
+/// of groups for day `now`. Pure, for unit tests: whatever relay receives
+/// them — primary or secondary — sees only rotating relay ids.
+pub(crate) fn presence_ids_for<'a>(
+    groups: impl IntoIterator<Item = &'a crate::relay_id::RelayIds>,
+    now: u64,
+) -> Vec<String> {
+    let mut out: Vec<String> = groups
+        .into_iter()
+        .flat_map(|ids| ids.presence_ids(now))
+        .collect();
+    out.dedup();
+    out
+}
+
+/// `(wanted, stale)` push ids of a set of groups for day `now`: register
+/// under `wanted`, unregister `stale` (aged out of the horizon). Pure, for
+/// unit tests; used for the primary and every secondary relay.
+pub(crate) fn push_ids_for<'a>(
+    groups: impl IntoIterator<Item = &'a crate::relay_id::RelayIds> + Clone,
+    now: u64,
+) -> (Vec<String>, Vec<String>) {
+    let wanted: Vec<String> = groups
+        .clone()
+        .into_iter()
+        .flat_map(|ids| ids.push_ids(now))
+        .collect();
+    let stale: Vec<String> = groups
+        .into_iter()
+        .flat_map(|ids| ids.stale_push_ids(now))
+        .filter(|id| !wanted.contains(id))
+        .collect();
+    (wanted, stale)
+}
+
 impl EngineRunner {
     pub(super) fn handle_relay_client(&mut self, event: relay::client::Event) {
         match event {
@@ -243,10 +278,11 @@ impl EngineRunner {
                 );
                 // Mark the matching group's namespace as registered.
                 let ns = namespace.to_string();
+                let now = crate::relay_id::current_period();
                 if let Some(g) = self
                     .groups
                     .values_mut()
-                    .find(|g| g.rendezvous_namespace == ns)
+                    .find(|g| g.relay_ids.match_id(&ns, now).is_some())
                 {
                     g.rendezvous_registered = true;
                 }
@@ -266,10 +302,11 @@ impl EngineRunner {
                     "Rendezvous registration failed at {rendezvous_node} namespace '{namespace}': {error:?}"
                 );
                 let ns = namespace.to_string();
+                let now = crate::relay_id::current_period();
                 if let Some(g) = self
                     .groups
                     .values_mut()
-                    .find(|g| g.rendezvous_namespace == ns)
+                    .find(|g| g.relay_ids.match_id(&ns, now).is_some())
                 {
                     g.rendezvous_registered = false;
                 }
@@ -359,13 +396,31 @@ impl EngineRunner {
         }
     }
 
-    /// Register every group's namespace with the rendezvous server.
+    /// Every group's current presence ids: its relay ids for yesterday and
+    /// today (`relay_id::RelayIds::presence_ids`), so peers whose clocks sit
+    /// on adjacent days still share one. Used as the rendezvous namespaces
+    /// and as the `AnnouncePresence` topics on every relay held.
+    pub(super) fn relay_presence_ids(&self) -> Vec<String> {
+        presence_ids_for(
+            self.groups.values().map(|g| &g.relay_ids),
+            crate::relay_id::current_period(),
+        )
+    }
+
+    /// Every group's push ids for the registration horizon, plus the
+    /// aged-out ids that may still be registered from an earlier day or run
+    /// (swept with `UnregisterToken` so they don't eat the relay's
+    /// per-device registration cap).
+    pub(super) fn relay_push_ids(&self) -> (Vec<String>, Vec<String>) {
+        push_ids_for(
+            self.groups.values().map(|g| &g.relay_ids),
+            crate::relay_id::current_period(),
+        )
+    }
+
+    /// Register every group's namespaces with the rendezvous server.
     pub(super) fn rendezvous_register(&mut self, server_peer_id: libp2p::PeerId) {
-        let namespaces: Vec<String> = self
-            .groups
-            .values()
-            .map(|g| g.rendezvous_namespace.clone())
-            .collect();
+        let namespaces = self.relay_presence_ids();
         for ns_str in namespaces {
             let namespace = match rendezvous::Namespace::new(ns_str.clone()) {
                 Ok(ns) => ns,
@@ -425,11 +480,7 @@ impl EngineRunner {
         // (a handful of peers per namespace) re-fetching the full registration
         // list each tick is negligible, and it always returns the namespace's
         // current registrations.
-        let namespaces: Vec<String> = self
-            .groups
-            .values()
-            .map(|g| g.rendezvous_namespace.clone())
-            .collect();
+        let namespaces = self.relay_presence_ids();
         for ns_str in namespaces {
             let namespace = match rendezvous::Namespace::new(ns_str.clone()) {
                 Ok(ns) => ns,
@@ -588,10 +639,29 @@ impl EngineRunner {
             }
             return;
         }
-        // Register every topic not yet covered on this connection.
-        let topics: Vec<String> = self.groups.values().map(|g| g.topic_name.clone()).collect();
-        for topic in topics {
-            self.register_push_token_for_topic(relay_peer_id, &topic);
+        // Register every group's push ids for the horizon (relay ids rotate
+        // daily and a sleeping phone cannot re-register at midnight, so the
+        // token is registered ahead: `relay_id::RelayIds::push_ids`). Ids
+        // already confirmed on this connection are skipped.
+        let (wanted, stale) = self.relay_push_ids();
+        // Aged-out ids, plus anything registered on this connection that is
+        // no longer wanted: each swept once per engine lifetime.
+        let stale: Vec<String> = stale
+            .into_iter()
+            .chain(
+                self.push_registered_topics
+                    .iter()
+                    .filter(|t| !wanted.contains(t))
+                    .cloned(),
+            )
+            .filter(|t| !wanted.contains(t) && !self.push_stale_swept.contains(t))
+            .collect();
+        for id in stale {
+            self.unregister_push_token_for_topic(relay_peer_id, &id);
+            self.push_stale_swept.insert(id);
+        }
+        for id in wanted {
+            self.register_push_token_for_topic(relay_peer_id, &id);
         }
     }
 
@@ -678,9 +748,11 @@ impl EngineRunner {
     /// how two foreground peers behind NAT discover each other without
     /// running a separate rendezvous server.
     pub(super) fn announce_presence_to_relay(&mut self, relay_peer_id: libp2p::PeerId) {
-        // Announce presence under every group's topic so the relay can introduce
-        // us to peers in each of our groups.
-        let topics: Vec<String> = self.groups.values().map(|g| g.topic_name.clone()).collect();
+        // Announce presence under every group's relay ids (yesterday's and
+        // today's — see `relay_id`) so the relay can introduce us to peers in
+        // each of our groups, including peers whose clock is on the
+        // neighbouring day. Primary and secondary relays alike.
+        let topics = self.relay_presence_ids();
         for topic in topics {
             let req = push_protocol::PushRequest::AnnouncePresence { topic };
             self.swarm
@@ -689,6 +761,41 @@ impl EngineRunner {
                 .send_request(&relay_peer_id, req);
         }
         tracing::info!("Announced presence to relay {relay_peer_id} for all group topics");
+    }
+
+    /// Day rollover for the relay-facing ids (`relay_id`). Presence and
+    /// rendezvous registrations live only as long as the relay connection /
+    /// registration TTL, so on a new day they are re-sent under the new id
+    /// (yesterday's stays valid through the overlap window) — to the primary
+    /// and every secondary relay held. Push ids are re-registered on the
+    /// same pass; mailbox appends and drains compute the day per call.
+    pub(super) fn maybe_rotate_relay_ids(&mut self) {
+        let now = crate::relay_id::current_period();
+        if now == self.relay_period {
+            return;
+        }
+        tracing::info!(
+            from = self.relay_period,
+            to = now,
+            "relay-facing ids rotated (new day) — re-announcing"
+        );
+        self.relay_period = now;
+        if let RelayState::Connected { relay_peer_id, .. }
+        | RelayState::Listening { relay_peer_id } = self.relay_state
+        {
+            self.announce_presence_to_relay(relay_peer_id);
+            self.last_presence_announce = Some(tokio::time::Instant::now());
+            self.maybe_register_push_token(relay_peer_id);
+        }
+        self.announce_presence_on_extra_relays();
+        self.register_push_tokens_on_extra_relays();
+        if let Some(ref rv_addr) = self.config.rendezvous_server
+            && let Some(libp2p::multiaddr::Protocol::P2p(rv_peer_id)) = rv_addr.iter().last()
+            && self.swarm.is_connected(&rv_peer_id)
+            && self.swarm.external_addresses().count() > 0
+        {
+            self.rendezvous_register(rv_peer_id);
+        }
     }
 
     /// Dial a peer introduced by the relay (via PeerList response or
@@ -935,7 +1042,9 @@ impl EngineRunner {
             return;
         };
         let req = push_protocol::PushRequest::NotifyTopic {
-            topic: g.topic_name.clone(),
+            // Today's relay id: every member registered its token for it
+            // ahead of time (`push_ids` spans now-1 ..= now+horizon).
+            topic: g.relay_ids.id(crate::relay_id::current_period()),
             sender_site_id: g
                 .site_id
                 .0
@@ -1101,5 +1210,59 @@ mod reconnect_schedule_tests {
                 dial: false
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod relay_facing_id_tests {
+    use super::{presence_ids_for, push_ids_for};
+    use crate::auth::GroupKey;
+    use crate::relay_id::{PUSH_HORIZON_DAYS, RELAY_ID_PREFIX, RelayIds};
+
+    fn groups() -> Vec<(String, RelayIds)> {
+        ["alpha", "beta"]
+            .iter()
+            .map(|t| {
+                let key = GroupKey::from_passphrase("pw", t);
+                let topic = key.derive_topic(t);
+                let ids = RelayIds::new(Some(&key), &topic);
+                (topic, ids)
+            })
+            .collect()
+    }
+
+    /// Everything the engine sends to a relay by name — presence (primary
+    /// and every secondary: both call the same helper), rendezvous
+    /// namespaces, push register/unregister ids — is a rotating relay id,
+    /// never a group's effective topic.
+    #[test]
+    fn relays_only_ever_see_rotating_ids() {
+        let gs = groups();
+        let now = 20_000;
+        let presence = presence_ids_for(gs.iter().map(|(_, i)| i), now);
+        let (wanted, stale) = push_ids_for(gs.iter().map(|(_, i)| i), now);
+        assert_eq!(presence.len(), 2 * gs.len());
+        assert_eq!(
+            wanted.len() as u64,
+            gs.len() as u64 * (PUSH_HORIZON_DAYS + 2)
+        );
+        assert!(!stale.is_empty());
+        for id in presence.iter().chain(&wanted).chain(&stale) {
+            assert!(id.starts_with(RELAY_ID_PREFIX), "{id}");
+            for (topic, _) in &gs {
+                assert_ne!(id, topic);
+                assert!(!id.contains(&topic["wavesync2-".len()..]));
+            }
+        }
+        for (_, ids) in &gs {
+            assert!(presence.contains(&ids.id(now)));
+            assert!(presence.contains(&ids.id(now - 1)));
+            assert!(!presence.contains(&ids.id(now - 2)));
+        }
+        assert!(stale.iter().all(|s| !wanted.contains(s)));
+        // A day later, today's presence id is yesterday's: overlap.
+        let tomorrow = presence_ids_for(gs.iter().map(|(_, i)| i), now + 1);
+        assert!(presence.iter().any(|p| tomorrow.contains(p)));
+        assert_ne!(presence, tomorrow);
     }
 }

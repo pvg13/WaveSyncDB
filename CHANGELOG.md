@@ -2,7 +2,63 @@
 
 ## Unreleased
 
+> **BREAKING — upgrade all peers together.** Relay-facing group identifiers
+> now rotate daily (below). A peer with this change and a peer without it
+> never meet through any relay, rendezvous server or mailbox host: no
+> introductions, no shared rendezvous namespace, no shared mailbox log, no
+> push wakes between them — and there is no error, they just stay apart.
+> LAN (mDNS), direct connections, PEX and member relays still work across
+> versions because the peer-to-peer protocol is unchanged. Needs a MINOR
+> bump. No relay change: any relay that serves 0.10.x serves this.
+
+### Changed
+
+- **No infrastructure can link a group across days any more (M2 phase 5,
+  item 12).** Relays, the rendezvous server and mailbox hosts used to see
+  each group's stable effective topic as the rendezvous namespace, the
+  presence (`AnnouncePresence` / `PeerJoined`) topic, the mailbox log name
+  and the push `RegisterToken` / `NotifyTopic` topic. They now see a per-day
+  relay id, `"wavesync2-r" + hex(BLAKE3-keyed(K, "wavesync-relay-id" ||
+  utc_day))` with `K` derived from the group key (new module
+  `wavesyncdb::relay_id`). This covers the primary relay and every
+  secondary relay held by multi-homing (presence, `PeerJoined`, push
+  tokens), and every mailbox host: the relay, open/blind anchors
+  (`wavesync_anchor`) and member peers hosting the mailbox. Overlap windows
+  absorb clock skew and the day boundary: presence and rendezvous use
+  yesterday's and today's ids (re-announced on every relay after
+  midnight); the mailbox appends under today's id on every host and drains
+  every unfinished day of the last 8 days on every host, with one cursor
+  per host and day (new table `_wavesync_mailbox_host_days`); push tokens
+  are registered for yesterday through six days ahead on every relay held,
+  so a phone that sleeps up to six days still gets woken (each push-enabled
+  group now costs 8 of a relay's 32 token rows per device, so at most 4
+  push-enabled groups per device; aged-out ids are unregistered). A member
+  mailbox host (own-groups mode) recognises its own groups' ids for the
+  days around its clock (appends: yesterday to tomorrow; fetches: the
+  drain window plus a day) and still stores an append only if it decrypts
+  under the group's mailbox key. Mailbox sealing is unchanged (the AEAD
+  still binds the stable effective topic, which is never sent).
+  Peer-to-peer messages (topic field, HMAC, PEX, member-relay checks) are
+  unchanged. On upgrade, a device that had used the relay mailbox drains
+  its old stable-topic log once (its single-relay cursor still migrates to
+  the primary relay), so entries appended before the upgrade are not lost,
+  and drops its old stable-topic push-token row at the same moment. Not
+  hidden: hosts still see stable peer ids, IP addresses and push tokens,
+  which can be correlated across days.
+
 ### Added
+
+- `wavesyncdb::relay_id`: `RelayIds`, `relay_id()`, `current_period()`,
+  `PERIOD_SECS`, `RELAY_ID_PREFIX`, and the hidden test hook
+  `set_period_offset_for_testing()` (simulate another UTC day).
+- e2e (`tests-e2e/tests/relay_rotation.rs`): one-day skew still meets via
+  the relay; two days apart does not until a runtime day change; both-offline
+  mailbox delivery across a day boundary; the relay's logs, metrics and
+  mailbox store never contain the group topic; split relays a day apart
+  meet through a secondary relay, whose logs never contain the topic
+  either. The test peer takes `RELAY_PERIOD_OFFSET_DAYS` and
+  `POST /relay_period_offset`; the harness gained `relay_logs`,
+  `relay_logs_of` and `set_relay_period_offset`.
 
 - **Member relays: `with_member_relay(true)` (M2 Phase 2 item 7).** Off by
   default and never switched on automatically. The node runs a libp2p

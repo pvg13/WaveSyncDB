@@ -903,13 +903,60 @@ pub(crate) async fn set_mailbox_acked_version(
 }
 
 /// One mailbox host's persisted client state (M2 item 9): the drain cursor
-/// and epoch for that host's log, and the append watermark W for that host.
-/// Keyed by the host's PeerId string. See `engine::mailbox_manager`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// and epoch for that host's log under the stable effective topic (the
+/// pre-rotation log, [`MailboxSlot::Legacy`]), the append watermark W for
+/// that host, and the per-day drain state of the rotating logs
+/// (`_wavesync_mailbox_host_days`). Keyed by the host's PeerId string. See
+/// `engine::mailbox_manager`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MailboxHostRow {
     pub cursor: u64,
     pub epoch: Option<u64>,
     pub acked_version: u64,
+    /// Drain state of this host's per-day logs, plus the legacy log's
+    /// `done` flag. Loaded with the row; written through the
+    /// `set_mailbox_host_day_*` functions, never by
+    /// [`put_mailbox_host_row`].
+    pub slots: std::collections::BTreeMap<MailboxSlot, MailboxSlotState>,
+}
+
+/// One mailbox log a group drains on a host. Relay-facing ids rotate daily
+/// (`relay_id`), so each day's appends land in a separate host log with its
+/// own seq space and epoch, and therefore its own cursor. `Legacy` is the
+/// log under the stable effective topic that clients used before rotation;
+/// its cursor/epoch are the host row's `cursor` / `epoch` columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum MailboxSlot {
+    Legacy,
+    Day(u64),
+}
+
+impl MailboxSlot {
+    /// Column encoding in `_wavesync_mailbox_host_days.day` (-1 = legacy).
+    fn to_column(self) -> i64 {
+        match self {
+            MailboxSlot::Legacy => -1,
+            MailboxSlot::Day(d) => d as i64,
+        }
+    }
+
+    fn from_column(v: i64) -> Self {
+        if v < 0 {
+            MailboxSlot::Legacy
+        } else {
+            MailboxSlot::Day(v as u64)
+        }
+    }
+}
+
+/// Persisted drain state of one [`MailboxSlot`] on one host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MailboxSlotState {
+    pub cursor: u64,
+    pub epoch: Option<u64>,
+    /// The log was fully drained after it closed (no honest peer appends to
+    /// it any more): never fetched again.
+    pub done: bool,
 }
 
 /// `_wavesync_meta` flag set once the legacy single-relay keys
@@ -924,6 +971,17 @@ async fn ensure_mailbox_hosts_table(db: &impl ConnectionTrait) -> Result<(), DbE
             cursor        INTEGER NOT NULL DEFAULT 0,
             epoch         INTEGER,
             acked_version INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .await?;
+    db.execute_unprepared(
+        "CREATE TABLE IF NOT EXISTS _wavesync_mailbox_host_days (
+            host   TEXT NOT NULL,
+            day    INTEGER NOT NULL,
+            cursor INTEGER NOT NULL DEFAULT 0,
+            epoch  INTEGER,
+            done   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (host, day)
         )",
     )
     .await?;
@@ -961,21 +1019,114 @@ pub(crate) async fn get_mailbox_host_rows(
     .one(db)
     .await?
     .is_some();
-    Ok((
-        rows.into_iter()
-            .map(|r| {
-                (
-                    r.host,
-                    MailboxHostRow {
-                        cursor: r.cursor as u64,
-                        epoch: r.epoch.map(|e| e as u64),
-                        acked_version: r.acked_version as u64,
-                    },
-                )
-            })
-            .collect(),
-        migrated,
+    #[derive(Debug, FromQueryResult)]
+    struct DayRow {
+        host: String,
+        day: i64,
+        cursor: i64,
+        epoch: Option<i64>,
+        done: i64,
+    }
+    let days = DayRow::find_by_statement(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "SELECT host, day, cursor, epoch, done FROM _wavesync_mailbox_host_days",
     ))
+    .all(db)
+    .await?;
+    let mut out: Vec<(String, MailboxHostRow)> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.host,
+                MailboxHostRow {
+                    cursor: r.cursor as u64,
+                    epoch: r.epoch.map(|e| e as u64),
+                    acked_version: r.acked_version as u64,
+                    slots: Default::default(),
+                },
+            )
+        })
+        .collect();
+    for d in days {
+        let state = MailboxSlotState {
+            cursor: d.cursor as u64,
+            epoch: d.epoch.map(|e| e as u64),
+            done: d.done != 0,
+        };
+        let slot = MailboxSlot::from_column(d.day);
+        match out.iter_mut().find(|(h, _)| *h == d.host) {
+            Some((_, row)) => {
+                row.slots.insert(slot, state);
+            }
+            None => {
+                let mut row = MailboxHostRow::default();
+                row.slots.insert(slot, state);
+                out.push((d.host, row));
+            }
+        }
+    }
+    Ok((out, migrated))
+}
+
+/// Persist one host's drain cursor + epoch for one day's log. Written only
+/// after the drained entries' applies commit (consume-once rule).
+pub(crate) async fn set_mailbox_host_day_cursor(
+    db: &impl ConnectionTrait,
+    host: &str,
+    day: u64,
+    cursor: u64,
+    epoch: u64,
+) -> Result<(), DbErr> {
+    ensure_mailbox_hosts_table(db).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT INTO _wavesync_mailbox_host_days (host, day, cursor, epoch, done)
+         VALUES ($1, $2, $3, $4, 0)
+         ON CONFLICT(host, day) DO UPDATE SET cursor = excluded.cursor, epoch = excluded.epoch",
+        [
+            host.into(),
+            MailboxSlot::Day(day).to_column().into(),
+            (cursor as i64).into(),
+            (epoch as i64).into(),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Mark one host log finished (see [`MailboxSlotState::done`]).
+pub(crate) async fn set_mailbox_host_slot_done(
+    db: &impl ConnectionTrait,
+    host: &str,
+    slot: MailboxSlot,
+) -> Result<(), DbErr> {
+    ensure_mailbox_hosts_table(db).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT INTO _wavesync_mailbox_host_days (host, day, cursor, epoch, done)
+         VALUES ($1, $2, 0, NULL, 1)
+         ON CONFLICT(host, day) DO UPDATE SET done = 1",
+        [host.into(), slot.to_column().into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Forget the per-day state of days older than `before` (outside every
+/// drain window, so never fetched again). Keeps the table bounded. The
+/// legacy row is kept.
+pub(crate) async fn prune_mailbox_host_days(
+    db: &impl ConnectionTrait,
+    before: u64,
+) -> Result<(), DbErr> {
+    ensure_mailbox_hosts_table(db).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "DELETE FROM _wavesync_mailbox_host_days WHERE day >= 0 AND day < $1",
+        [(before as i64).into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 /// Write a host's full row (used when a host's state is first created, so
@@ -983,7 +1134,7 @@ pub(crate) async fn get_mailbox_host_rows(
 pub(crate) async fn put_mailbox_host_row(
     db: &impl ConnectionTrait,
     host: &str,
-    row: MailboxHostRow,
+    row: &MailboxHostRow,
 ) -> Result<(), DbErr> {
     ensure_mailbox_hosts_table(db).await?;
     db.execute_raw(Statement::from_sql_and_values(
@@ -1347,10 +1498,11 @@ mod tests {
         put_mailbox_host_row(
             &db,
             "relay",
-            MailboxHostRow {
+            &MailboxHostRow {
                 cursor: 5,
                 epoch: Some(u64::MAX),
                 acked_version: 9,
+                slots: Default::default(),
             },
         )
         .await
@@ -1377,7 +1529,8 @@ mod tests {
                     MailboxHostRow {
                         cursor: 2,
                         epoch: Some(11),
-                        acked_version: 3
+                        acked_version: 3,
+                        slots: Default::default(),
                     }
                 ),
                 (
@@ -1385,11 +1538,64 @@ mod tests {
                     MailboxHostRow {
                         cursor: 6,
                         epoch: Some(u64::MAX),
-                        acked_version: 9
+                        acked_version: 9,
+                        slots: Default::default(),
                     }
                 ),
             ]
         );
+    }
+
+    /// Rotating logs: each (host, day) has its own cursor, epoch and done
+    /// flag; the legacy log's done flag lives in the same table; pruning
+    /// drops old days only.
+    #[tokio::test]
+    async fn test_mailbox_host_day_slots_roundtrip_and_prune() {
+        let db = setup_db().await;
+        set_mailbox_host_cursor(&db, "relay", 4, 1).await.unwrap();
+        set_mailbox_host_day_cursor(&db, "relay", 100, 9, 3)
+            .await
+            .unwrap();
+        set_mailbox_host_day_cursor(&db, "relay", 101, 2, 4)
+            .await
+            .unwrap();
+        set_mailbox_host_slot_done(&db, "relay", MailboxSlot::Day(100))
+            .await
+            .unwrap();
+        set_mailbox_host_slot_done(&db, "relay", MailboxSlot::Legacy)
+            .await
+            .unwrap();
+        // A day row for a host with no main row yet still loads.
+        set_mailbox_host_day_cursor(&db, "anchor", 101, 7, 8)
+            .await
+            .unwrap();
+        // Re-writing a cursor keeps the done flag.
+        set_mailbox_host_day_cursor(&db, "relay", 100, 10, 3)
+            .await
+            .unwrap();
+
+        let (rows, _) = get_mailbox_host_rows(&db).await.unwrap();
+        let relay = &rows.iter().find(|(h, _)| h == "relay").unwrap().1;
+        assert_eq!((relay.cursor, relay.epoch), (4, Some(1)));
+        assert_eq!(
+            relay.slots[&MailboxSlot::Day(100)],
+            MailboxSlotState {
+                cursor: 10,
+                epoch: Some(3),
+                done: true
+            }
+        );
+        assert_eq!(relay.slots[&MailboxSlot::Day(101)].cursor, 2);
+        assert!(relay.slots[&MailboxSlot::Legacy].done);
+        let anchor = &rows.iter().find(|(h, _)| h == "anchor").unwrap().1;
+        assert_eq!(anchor.slots[&MailboxSlot::Day(101)].epoch, Some(8));
+
+        prune_mailbox_host_days(&db, 101).await.unwrap();
+        let (rows, _) = get_mailbox_host_rows(&db).await.unwrap();
+        let relay = &rows.iter().find(|(h, _)| h == "relay").unwrap().1;
+        assert!(!relay.slots.contains_key(&MailboxSlot::Day(100)));
+        assert!(relay.slots.contains_key(&MailboxSlot::Day(101)));
+        assert!(relay.slots.contains_key(&MailboxSlot::Legacy));
     }
 
     #[tokio::test]

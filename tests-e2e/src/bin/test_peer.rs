@@ -97,6 +97,14 @@ async fn main() -> Result<()> {
     let db_url = std::env::var("DB_URL").context("DB_URL is required")?;
     let topic = std::env::var("TOPIC").context("TOPIC is required")?;
 
+    // Simulated day offset for the rotating relay-facing ids (test hook):
+    // lets a scenario put this peer on another UTC day than its neighbours.
+    if let Ok(days) = std::env::var("RELAY_PERIOD_OFFSET_DAYS")
+        && let Ok(days) = days.parse::<i64>()
+    {
+        wavesyncdb::relay_id::set_period_offset_for_testing(days);
+    }
+
     let mut builder =
         WaveSyncDbBuilder::new(&db_url, &topic).with_sync_interval(Duration::from_secs(2));
 
@@ -200,6 +208,7 @@ async fn main() -> Result<()> {
         .route("/hints", get(get_hints).post(add_hints))
         .route("/push_wake", post(push_wake))
         .route("/register_push", post(register_push))
+        .route("/relay_period_offset", post(relay_period_offset))
         .route("/tasks", get(list_tasks).post(insert_task))
         .route("/tasks/:id", get(get_task).put(update_task))
         .route("/g2/tasks", get(list_tasks_g2).post(insert_task_g2))
@@ -274,6 +283,19 @@ async fn register_push(State(s): State<AppState>) -> impl IntoResponse {
         }
         _ => StatusCode::PRECONDITION_FAILED,
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct PeriodOffsetRequest {
+    days: i64,
+}
+
+/// Move this peer to another simulated UTC day (rotating relay ids). The
+/// engine notices on its next 5s relay tick and re-announces; mailbox
+/// appends and drains use the new day immediately.
+async fn relay_period_offset(Json(req): Json<PeriodOffsetRequest>) -> impl IntoResponse {
+    wavesyncdb::relay_id::set_period_offset_for_testing(req.days);
+    Json(serde_json::json!({ "period": wavesyncdb::relay_id::current_period() }))
 }
 
 #[derive(Debug, Deserialize, Default)]

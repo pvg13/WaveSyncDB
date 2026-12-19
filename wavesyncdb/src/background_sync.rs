@@ -98,11 +98,12 @@ pub async fn background_sync_with_peers(
 
 /// Performs a one-shot background sync, optionally **targeting a single group**.
 ///
-/// `target_effective_topic` is the effective (PSK-derived) topic carried in the
-/// FCM/APNs `data` payload by the relay's `NotifyTopic` push — it names the one
-/// group whose data changed. When `Some`:
+/// `target_effective_topic` is the `topic` carried in the FCM/APNs `data`
+/// payload by the relay's `NotifyTopic` push — it names the one group whose
+/// data changed. Current senders put the group's rotating relay id there
+/// (`relay_id`); the group's effective topic is still accepted. When `Some`:
 ///
-/// * if it is the **default** group's effective topic → only the default group
+/// * if it names the **default** group → only the default group
 ///   is synced (no extra groups are rejoined);
 /// * if it matches a **configured extra** group → the engine is built on the
 ///   default group (the node identity) and only that one extra group is rejoined;
@@ -345,14 +346,14 @@ async fn background_sync_core(
     // have failed on, so this is unreachable in practice; the fallback is
     // just defensive). It's only ever used for topic-string comparison
     // below, never for anything cryptographic.
-    let default_effective = derive_effective_topic(
+    let default_effective = derive_wake_ids(
         &config.topic,
         config.passphrase.as_deref(),
         cache_dir.as_deref(),
         config.group_key_cache_enabled,
         key_cache_load_only,
     )
-    .unwrap_or_else(|| config.topic.clone());
+    .unwrap_or_else(|| WakeIds::plain(&config.topic));
     let selected = groups_to_rejoin(
         target_effective_topic,
         &default_effective,
@@ -812,6 +813,7 @@ fn scaled_completion_grace(base: Duration, timeout: Duration) -> Duration {
 /// missed — the caller can't know this group's effective topic without
 /// running the KDF, and load-only mode means it must not. Off iOS this can
 /// never happen (`group_key_for_dir` ignores `load_only` there).
+#[cfg(test)]
 fn derive_effective_topic(
     user_topic: &str,
     passphrase: Option<&str>,
@@ -819,13 +821,59 @@ fn derive_effective_topic(
     cache_enabled: bool,
     load_only: bool,
 ) -> Option<String> {
+    derive_wake_ids(user_topic, passphrase, cache_dir, cache_enabled, load_only)
+        .map(|w| w.effective)
+}
+
+/// The names a push payload's `topic` can carry for one group: its
+/// effective topic (older relays / payloads) or one of its rotating relay
+/// ids (`relay_id` — what the engine registers push tokens under).
+struct WakeIds {
+    effective: String,
+    relay: crate::relay_id::RelayIds,
+}
+
+impl WakeIds {
+    /// Ids of a group with no passphrase (effective topic = `topic`).
+    fn plain(topic: &str) -> Self {
+        Self {
+            effective: topic.to_string(),
+            relay: crate::relay_id::RelayIds::new(None, topic),
+        }
+    }
+
+    /// Whether a push for `target` is addressed to this group.
+    fn matches(&self, target: &str) -> bool {
+        target == self.effective
+            || self
+                .relay
+                .match_id(target, crate::relay_id::current_period())
+                .is_some()
+    }
+}
+
+/// [`derive_effective_topic`] plus the group's relay ids. Same cache /
+/// load-only contract.
+fn derive_wake_ids(
+    user_topic: &str,
+    passphrase: Option<&str>,
+    cache_dir: Option<&std::path::Path>,
+    cache_enabled: bool,
+    load_only: bool,
+) -> Option<WakeIds> {
     match passphrase {
         Some(p) => {
             crate::connection::group_key_for_dir(p, user_topic, cache_dir, cache_enabled, load_only)
                 .ok()
-                .map(|k| k.derive_topic(user_topic))
+                .map(|k| {
+                    let effective = k.derive_topic(user_topic);
+                    WakeIds {
+                        relay: crate::relay_id::RelayIds::new(Some(&k), &effective),
+                        effective,
+                    }
+                })
         }
-        None => Some(user_topic.to_string()),
+        None => Some(WakeIds::plain(user_topic)),
     }
 }
 
@@ -849,7 +897,7 @@ fn derive_effective_topic(
 /// harmlessly, fail the same cache-miss check).
 fn groups_to_rejoin(
     target_effective_topic: Option<&str>,
-    default_effective: &str,
+    default_effective: &WakeIds,
     groups: &[crate::connection::GroupConfig],
     cache_dir: Option<&std::path::Path>,
     cache_enabled: bool,
@@ -858,21 +906,21 @@ fn groups_to_rejoin(
     let Some(target) = target_effective_topic else {
         return (0..groups.len()).collect();
     };
-    if target == default_effective {
+    if default_effective.matches(target) {
         return Vec::new();
     }
     let matched: Vec<usize> = groups
         .iter()
         .enumerate()
         .filter(|(_, g)| {
-            derive_effective_topic(
+            derive_wake_ids(
                 &g.user_topic,
                 Some(&g.passphrase),
                 cache_dir,
                 cache_enabled,
                 load_only,
             )
-            .is_some_and(|eff| eff == target)
+            .is_some_and(|w| w.matches(target))
         })
         .map(|(i, _)| i)
         .collect();
@@ -912,16 +960,48 @@ mod tests {
     #[test]
     fn no_target_rejoins_all_groups() {
         let groups = vec![group("beta", "pb"), group("gamma", "pg")];
-        let sel = groups_to_rejoin(None, "wavesync-default", &groups, None, true, false);
+        let sel = groups_to_rejoin(
+            None,
+            &WakeIds::plain("wavesync-default"),
+            &groups,
+            None,
+            true,
+            false,
+        );
         assert_eq!(sel, vec![0, 1]);
     }
 
     #[test]
     fn target_default_rejoins_nothing() {
         let groups = vec![group("beta", "pb")];
-        let default_eff = eff("alpha", Some("pa"), None, true);
-        let sel = groups_to_rejoin(Some(&default_eff), &default_eff, &groups, None, true, false);
+        let default_ids = derive_wake_ids("alpha", Some("pa"), None, true, false).unwrap();
+        let default_eff = default_ids.effective.clone();
+        let sel = groups_to_rejoin(Some(&default_eff), &default_ids, &groups, None, true, false);
         assert!(sel.is_empty(), "default-targeted wake skips extra groups");
+        // A payload carrying today's (or yesterday's) relay id — what the
+        // relay stamps now that ids rotate — targets the default group too.
+        let now = crate::relay_id::current_period();
+        for p in [now, now - 1] {
+            let rid = default_ids.relay.id(p);
+            let sel = groups_to_rejoin(Some(&rid), &default_ids, &groups, None, true, false);
+            assert!(sel.is_empty(), "relay-id-targeted default wake");
+        }
+    }
+
+    #[test]
+    fn relay_id_target_rejoins_only_that_group() {
+        let groups = vec![group("beta", "pb"), group("gamma", "pg")];
+        let gamma = derive_wake_ids("gamma", Some("pg"), None, true, false).unwrap();
+        let rid = gamma.relay.id(crate::relay_id::current_period() + 1);
+        let sel = groups_to_rejoin(
+            Some(&rid),
+            &WakeIds::plain("wavesync-default"),
+            &groups,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(sel, vec![1], "relay id maps back to its group");
     }
 
     #[test]
@@ -930,7 +1010,7 @@ mod tests {
         let beta_eff = eff("beta", Some("pb"), None, true);
         let sel = groups_to_rejoin(
             Some(&beta_eff),
-            "wavesync-default",
+            &WakeIds::plain("wavesync-default"),
             &groups,
             None,
             true,
@@ -944,7 +1024,7 @@ mod tests {
         let groups = vec![group("beta", "pb"), group("gamma", "pg")];
         let sel = groups_to_rejoin(
             Some("wavesync-stranger"),
-            "wavesync-default",
+            &WakeIds::plain("wavesync-default"),
             &groups,
             None,
             true,
@@ -1022,7 +1102,7 @@ mod tests {
         let groups = vec![group("beta", "pb")];
         let sel = groups_to_rejoin(
             Some("wavesync2-somehash"),
-            "wavesync-default",
+            &WakeIds::plain("wavesync-default"),
             &groups,
             Some(&dir),
             true,

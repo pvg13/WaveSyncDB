@@ -266,7 +266,20 @@ Not done:
     - UnifiedPush option on Android (self-hostable);
     - the gateway learns only "wake token X", not group membership.
 
-**Item 12: built on the separate branch `m2-phase5` (not merged, needs a coordinated release).** Daily relay ids `"wavesync2-r" + hex(BLAKE3-keyed(K, "wavesync-relay-id" ‖ day))` for rendezvous, presence, mailbox (per-day cursors) and push tokens (registered for day −1 … +6); the relay binary is unchanged. e2e `relay_rotation` 3/3. Costs: at most 4 push-enabled groups per device per relay, a phone asleep more than 6 days misses wakes until it next opens, the relay keeps one empty head row per group per day. Mixed versions never meet through the relay (LAN and direct sync are unaffected), so it ships only as a MINOR with "upgrade all peers together".
+**Item 12: built on `m2` (2026-12-19) — as built.**
+> **BREAKING — upgrade all peers together.** New and old peers never meet
+> through any relay, rendezvous server or mailbox host (different ids, no
+> error). LAN/mDNS, direct connections, PEX and member relays still work
+> across versions: the peer↔peer protocol is unchanged. No relay change
+> (ids are opaque strings to it). Ships as a MINOR.
+
+New module `wavesyncdb::relay_id`. The relay-facing id of a group for UTC day `d` is `"wavesync2-r" + hex(BLAKE3-keyed(K, "wavesync-relay-id" || d_le64))`, `K = BLAKE3-derive_key("wavesyncdb-relay-id-v1", group_key)` (open groups derive `K` from the effective topic). It replaces the effective topic everywhere infrastructure saw it, on the primary relay and on every secondary relay held by multi-homing: rendezvous register/discover and presence (`AnnouncePresence`; `PeerJoined` is matched back to any held group by id) use `d-1` and `d`; push tokens are registered for `d-1 ..= d+6` (aged-out ids unregistered, on secondaries too; at most 4 push-enabled groups per device per relay because of the relay's 32-rows-per-peer cap); `NotifyTopic` uses `d`. A day change re-announces and re-registers on every relay held on the next 5 s relay tick (native) or 30 s tick (browser).
+
+Mailbox × hosts × days: appends (fast path and heal chunks) go to `d`'s id on every host. Drain state is keyed by host **and** day (`_wavesync_mailbox_host_days`): one drain session per host walks that host's unfinished logs oldest first, every day of `d-8 ..= d+1` not marked done, one fetch in flight; a day is marked done only after a clean drain once `d >= day+2`, so the steady state is three small fetches per host per drain. Per-page cursors are persisted only after the applies commit and unregistered-table entries are never consumed (#104 rules unchanged). Watermark W, the unacked set, heal batches and the startup heal stay per host only: they track which local versions a host holds, and a drainer reads every day of its window, so the day a version landed in does not matter; appends are never gated on version coverage. Member hosts (own-groups mode) map a requested id back to one of their groups by computing that group's ids around their own clock (appends `d-1 ..= d+1`, fetches `d-9 ..= d+2`) and still store an append only if it opens under the group's mailbox key, with the stable effective topic as AEAD associated data (sealing unchanged). Open/blind hosts (`wavesync_anchor`) are unchanged. Legacy migration: the 0.10.x single-relay cursor still migrates to the primary relay's host row, which is now the cursor of the pre-rotation log under the effective topic; that log is drained once (only where an epoch is known) and its push-token row is unregistered at the same moment; a host that answers `Disabled` for it (a member host) simply finishes it. PEX and member-relay gating are unchanged (peer-to-peer, group-MAC'd).
+
+Not hidden: peer ids, IP addresses and push tokens are stable, so an operator correlating on those can still link a device's days (needs the push-gateway split, item 13, and per-day relay-facing peer ids). The relay creates one empty mailbox head row per group per day it is fetched; its metric labels are capped at 256 per process, so rotating ids fold into `other` sooner.
+
+Measured: see the item 12 test record below.
 
 **Item 13: not started.** Depends on deciding the gateway trust model (UnifiedPush on Android, APNs needs a key holder).
 

@@ -83,6 +83,7 @@ impl EngineRunner {
                 self.push_pending_registrations.clear();
                 for e in &mut self.extra_relays {
                     e.push_registered.clear();
+                    e.push_swept.clear();
                 }
                 self.register_push_tokens_on_extra_relays();
                 // If relay is already connected, register immediately
@@ -180,7 +181,7 @@ impl EngineRunner {
             mailbox_meta,
         } = init;
 
-        let rendezvous_namespace = topic_name.clone();
+        let relay_ids = crate::relay_id::RelayIds::new(group_key.as_ref(), &topic_name);
         let group = GroupState {
             db,
             change_tx,
@@ -197,7 +198,7 @@ impl EngineRunner {
             registry_ready,
             registry_is_ready: false,
             group_key,
-            rendezvous_namespace,
+            relay_ids,
             rendezvous_registered: false,
             rejected_peers: std::collections::HashMap::new(),
             verified_peers: std::collections::HashSet::new(),
@@ -254,7 +255,9 @@ impl EngineRunner {
             // relay-connect registration only covered groups present at that
             // moment; a group joined later (e.g. a household joined after
             // login) would otherwise never be registered.
-            self.register_push_token_for_topic(relay_peer_id, &topic_name);
+            // Registered under every push id of the horizon (relay ids
+            // rotate daily — see `relay_id`); idempotent per id.
+            self.maybe_register_push_token(relay_peer_id);
             // NOTE: no mailbox drain here. The app registers the group's
             // schema only after `join_group()` returns, and a drain racing
             // that registration consumed entries the apply path rejected as
@@ -279,23 +282,25 @@ impl EngineRunner {
         }
         if let Some(group) = self.groups.remove(&effective_topic) {
             tracing::info!("Left sync group (effective topic {effective_topic})");
-            // Stop the relay from waking this device for the left group's
-            // topic. Skip if another remaining group shares the same topic name.
-            if let RelayState::Connected { relay_peer_id, .. }
-            | RelayState::Listening { relay_peer_id } = self.relay_state
-                && !self
-                    .groups
-                    .values()
-                    .any(|g| g.topic_name == group.topic_name)
-            {
-                self.unregister_push_token_for_topic(relay_peer_id, &group.topic_name);
-            }
-            if !self
+            // Stop every relay from waking this device for the left group:
+            // drop every push id it registered (the whole horizon). Skip if
+            // another remaining group shares the same topic name (same ids).
+            let shared = self
                 .groups
                 .values()
-                .any(|g| g.topic_name == group.topic_name)
-            {
-                self.unregister_push_token_on_extra_relays(&group.topic_name);
+                .any(|g| g.topic_name == group.topic_name);
+            if !shared {
+                let ids = group.relay_ids.push_ids(crate::relay_id::current_period());
+                if let RelayState::Connected { relay_peer_id, .. }
+                | RelayState::Listening { relay_peer_id } = self.relay_state
+                {
+                    for id in &ids {
+                        self.unregister_push_token_for_topic(relay_peer_id, id);
+                    }
+                }
+                for id in &ids {
+                    self.unregister_push_token_on_extra_relays(id);
+                }
             }
             self.update_network_status();
         } else {

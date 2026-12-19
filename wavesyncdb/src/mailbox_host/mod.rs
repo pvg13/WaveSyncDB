@@ -23,11 +23,14 @@
 //! requests themselves still use `/wavesync/mailbox/1.0.0`.
 //!
 //! Access modes ([`MailboxHostConfig::open`]):
-//! * **Own groups (default, `open = false`)**: only the topics of groups this
+//! * **Own groups (default, `open = false`)**: only the logs of groups this
 //!   node belongs to are served, and an append must open (AEAD) under that
 //!   group's mailbox key before it is stored — the mailbox path's form of
 //!   the group-membership proof every other message path checks with HMAC.
-//!   A non-member can neither fill the store nor read it.
+//!   A non-member can neither fill the store nor read it. Logs are named by
+//!   the group's rotating relay id (`relay_id`), never by its topic: the
+//!   host recognises its groups' ids for the days around its own clock and
+//!   opens appends with the stable effective topic as associated data.
 //! * **Open / blind (`open = true`)**: any topic, quota-shaped admission only,
 //!   exactly the relay's trust model (the host holds no key). Meant for
 //!   anchors serving groups they are not members of.
@@ -129,8 +132,10 @@ pub(crate) enum HostJob {
         topic: String,
         nonce: String,
         ciphertext: String,
-        /// Own-groups mode: the group's mailbox key the entry must open under.
-        verify_key: Option<[u8; 32]>,
+        /// Own-groups mode: the group's mailbox key the entry must open
+        /// under, and the AEAD associated data (the group's stable effective
+        /// topic — the request names the log by its rotating relay id).
+        verify: Option<([u8; 32], String)>,
     },
     Fetch {
         topic: String,
@@ -260,8 +265,11 @@ impl MailboxHostRuntime {
         });
     }
 
-    /// Admit and queue one inbound request. `group_key` maps a topic to the
-    /// mailbox key of a group this node belongs to. Rejections are answered
+    /// Admit and queue one inbound request. `group_key(topic, is_append)`
+    /// maps a requested log name (a rotating relay id) to a group this node
+    /// belongs to: its mailbox key and the effective topic the entries are
+    /// sealed under. Appends and fetches accept different day windows (see
+    /// `relay_id::RelayIds::host_append_periods`). Rejections are answered
     /// through the same results channel, so the loop has one send path.
     pub(crate) fn handle_request(
         &mut self,
@@ -269,7 +277,7 @@ impl MailboxHostRuntime {
         conn: ConnectionId,
         request: MailboxRequest,
         reply: Reply,
-        group_key: impl Fn(&str) -> Option<[u8; 32]>,
+        group_key: impl Fn(&str, bool) -> Option<([u8; 32], String)>,
     ) {
         let job = match self.admit(peer, conn, request, group_key) {
             Ok(job) => job,
@@ -309,15 +317,16 @@ impl MailboxHostRuntime {
         peer: PeerId,
         conn: ConnectionId,
         request: MailboxRequest,
-        group_key: impl Fn(&str) -> Option<[u8; 32]>,
+        group_key: impl Fn(&str, bool) -> Option<([u8; 32], String)>,
     ) -> Result<HostJob, MailboxResponse> {
-        let topic = match &request {
-            MailboxRequest::Append { topic, .. } | MailboxRequest::Fetch { topic, .. } => topic,
+        let (topic, is_append) = match &request {
+            MailboxRequest::Append { topic, .. } => (topic, true),
+            MailboxRequest::Fetch { topic, .. } => (topic, false),
         };
-        let verify_key = if self.open {
+        let verify = if self.open {
             None
         } else {
-            match group_key(topic) {
+            match group_key(topic, is_append) {
                 Some(k) => Some(k),
                 None => {
                     return Err(error(
@@ -345,7 +354,7 @@ impl MailboxHostRuntime {
                     topic,
                     nonce,
                     ciphertext,
-                    verify_key,
+                    verify,
                 })
             }
             MailboxRequest::Fetch {
@@ -386,16 +395,16 @@ pub(crate) async fn execute(store: &MailboxStore, job: HostJob) -> MailboxRespon
             topic,
             nonce,
             ciphertext,
-            verify_key,
+            verify,
         } => {
             let (Some(nonce), Some(ciphertext)) = (b64::decode(&nonce), b64::decode(&ciphertext))
             else {
                 return error(MailboxErrorKind::Internal, "invalid base64 payload");
             };
-            if let Some(key) = verify_key {
+            if let Some((key, aad_topic)) = verify {
                 let authentic = <[u8; mailbox_seal::NONCE_LEN]>::try_from(nonce.as_slice())
                     .ok()
-                    .is_some_and(|n| mailbox_seal::open(&key, &topic, &n, &ciphertext).is_ok());
+                    .is_some_and(|n| mailbox_seal::open(&key, &aad_topic, &n, &ciphertext).is_ok());
                 if !authentic {
                     tracing::debug!("mailbox host: refused an append that fails group AEAD");
                     return error(
@@ -492,7 +501,7 @@ mod tests {
             topic: topic.into(),
             nonce: b64::encode(&sealed.nonce),
             ciphertext: b64::encode(&sealed.ciphertext),
-            verify_key: verify,
+            verify: verify.map(|k| (k, topic.to_string())),
         }
     }
 
@@ -521,7 +530,7 @@ mod tests {
                 topic: "t".into(),
                 nonce: b64::encode(&sealed.nonce),
                 ciphertext: b64::encode(&sealed.ciphertext),
-                verify_key: Some(key),
+                verify: Some((key, "t".into())),
             },
         )
         .await;
@@ -592,7 +601,7 @@ mod tests {
             PeerId::random(),
             ConnectionId::new_unchecked(1),
             req,
-            |_| None,
+            |_, _| None,
         );
         assert!(matches!(
             r,

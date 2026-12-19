@@ -237,7 +237,9 @@ class WaveSyncService : FirebaseMessagingService() {
             Log.i(TAG, "FCM includes peer addresses: ${peerAddrsJson.take(100)}...")
         }
 
-        // Effective (PSK-derived) topic of the group that changed; sync only it.
+        // Relay id of the group that changed (rotates daily; the Rust side maps
+        // it back to the group, or to the effective topic for older relays).
+        // Sync only that group.
         val topic = message.data["topic"]
 
         val dbUrl = findDatabaseUrl()

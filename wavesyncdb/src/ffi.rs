@@ -348,8 +348,8 @@ pub extern "system" fn Java_dev_dioxus_main_WaveSyncService_backgroundSyncTarget
 ///
 /// Mirrors the exact keys `WaveSyncPushHandler` reads from the APNs
 /// `userInfo` dictionary on the app side (`WaveSyncPushHandler.swift`): a
-/// top-level `"topic"` string (the effective/PSK-derived topic the relay
-/// stamped on the alert push) and an optional `"peer_addrs"` string, itself
+/// top-level `"topic"` string (the group's rotating relay id — see
+/// `relay_id` — that the relay stamped on the alert push) and an optional `"peer_addrs"` string, itself
 /// JSON-encoding an array of multiaddr strings.
 ///
 /// Returns `None` only when `topic` is missing or not a string — a push with

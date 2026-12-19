@@ -72,10 +72,41 @@
 //! * Duplicate deliveries (the same write drained from two hosts) are
 //!   harmless: the per-column CRDT apply is idempotent. Each host's cursor
 //!   advances only after its entries' applies commit (consume-once rule).
+//!
+//! ## Rotating logs (M2 item 12)
+//!
+//! No host ever sees the group's effective topic: every request names the
+//! log by the group's relay id for a UTC day (`relay_id`). Each day is a
+//! separate log on each host, with its own seq space and epoch, so drain
+//! state is keyed by **host × day** (`MailboxHostState::days`, persisted in
+//! `_wavesync_mailbox_host_days`). What stays per host only is everything
+//! about *which local versions a host holds* — W, the unacked set, the heal
+//! batch, the startup heal — because a drainer reads every day of its
+//! lookback window, so it does not matter which day's log a version landed
+//! in:
+//!
+//! * appends (fast path and heal chunks) go to today's id on every host;
+//! * a drain session on one host walks that host's unfinished logs oldest
+//!   first: the pre-rotation log under the effective topic (only if this
+//!   device had drained it before — its cursor/epoch are the host row's
+//!   own columns — and not yet finished), then every day of
+//!   `now-MAILBOX_LOOKBACK_DAYS ..= now+1` not marked done. One fetch is in
+//!   flight per host at a time; each page's cursor is persisted only after
+//!   its applies commit (#104 unchanged). A day is marked done only after a
+//!   clean drain once it has closed (two days past), so the steady state is
+//!   three small fetches per host per drain;
+//! * a host answering `Disabled` for the pre-rotation log (a member host
+//!   that only knows relay ids) just finishes that log; for a day log it
+//!   means the host does not hold the group, as before;
+//! * the legacy single-relay keys still migrate to the primary relay's row
+//!   (that IS the pre-rotation log's cursor on that relay), so a device
+//!   upgrading from 0.10.x drains its old stable-topic log once and loses
+//!   nothing appended before the upgrade; at the same moment it unregisters
+//!   the push token row the old version registered under the topic.
 
 use super::*;
 use crate::mailbox_seal;
-use crate::shadow::MailboxHostRow;
+use crate::shadow::{MailboxHostRow, MailboxSlot};
 use crate::wire::mailbox_protocol::{
     MailboxEntry, MailboxErrorKind, MailboxRequest, MailboxResponse, b64, fetch_gap_detected,
 };
@@ -91,6 +122,56 @@ const DRAIN_PAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// under the relay's default 4 MiB per-entry cap (which is operator-tunable
 /// and not known client-side).
 const HEAL_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// An in-flight fetch, keyed by its outbound request id.
+pub(crate) struct MailboxFetchCtx {
+    pub effective_topic: String,
+    /// The mailbox host the fetch went to.
+    pub host: PeerId,
+    /// The log being drained (must still be the host session's front slot).
+    pub slot: MailboxSlot,
+    /// The cursor the fetch was issued from (needed for the gap predicate).
+    pub after_seq: u64,
+}
+
+/// The logs a drain session on one host walks, oldest first: the
+/// pre-rotation log only if this device drained it before (an epoch is
+/// known) and has not finished it, then every day of the drain window not
+/// marked done. Pure, for unit tests.
+pub(crate) fn plan_host_drain(h: &MailboxHostState, now: u64) -> VecDeque<MailboxSlot> {
+    let mut out = VecDeque::new();
+    if h.epoch.is_some() && !h.legacy_done {
+        out.push_back(MailboxSlot::Legacy);
+    }
+    for p in crate::relay_id::RelayIds::drain_periods(now) {
+        if !h.days.get(&p).is_some_and(|d| d.done) {
+            out.push_back(MailboxSlot::Day(p));
+        }
+    }
+    out
+}
+
+/// Member-host admission (own-groups mode): map a requested log name to one
+/// of this node's groups — its mailbox key and the effective topic its
+/// entries are sealed under. Only rotating relay ids are recognised (never
+/// the topic itself), for the days around `now`: appends `now-1 ..= now+1`,
+/// fetches the whole drain window widened by a day. Pure, for unit tests.
+pub(crate) fn host_group_lookup<'a>(
+    groups: impl IntoIterator<Item = (&'a crate::relay_id::RelayIds, &'a str, &'a GroupKey)>,
+    log: &str,
+    is_append: bool,
+    now: u64,
+) -> Option<([u8; 32], String)> {
+    let periods = if is_append {
+        crate::relay_id::RelayIds::host_append_periods(now)
+    } else {
+        crate::relay_id::RelayIds::host_fetch_periods(now)
+    };
+    groups.into_iter().find_map(|(ids, topic, key)| {
+        ids.match_in(log, periods.clone())
+            .map(|_| (key.mailbox_key(), topic.to_string()))
+    })
+}
 
 /// An in-flight append, keyed by its outbound request id.
 pub(crate) struct MailboxAppendCtx {
@@ -119,12 +200,21 @@ pub(crate) struct MailboxHeal {
 /// One mailbox host's client state for one group.
 #[derive(Default)]
 pub(crate) struct MailboxHostState {
-    /// Last seq of this host's log applied locally. Persisted only after the
-    /// drained entries' applies commit.
+    /// Last seq of this host's pre-rotation log (under the effective topic)
+    /// applied locally. Persisted only after the drained entries' applies
+    /// commit.
     pub cursor: u64,
-    /// The host log's epoch the cursor belongs to (`None` before the first
-    /// drain). A mismatch on fetch = log reset = gap fallback.
+    /// The pre-rotation log's epoch the cursor belongs to (`None`: this
+    /// device never drained that log on this host, so it never will). A
+    /// mismatch on fetch = log reset = gap fallback.
     pub epoch: Option<u64>,
+    /// The pre-rotation log is finished on this host.
+    pub legacy_done: bool,
+    /// Drain state of this host's per-day logs (cursor, epoch, done), keyed
+    /// by UTC day. Same consume-once rule as `cursor`.
+    pub days: std::collections::BTreeMap<u64, shadow::MailboxSlotState>,
+    /// The in-flight drain session's remaining logs, front = being fetched.
+    pub drain_slots: VecDeque<MailboxSlot>,
     /// Watermark W. Invariant: W is strictly below every version in
     /// `unacked`, so a healing delta built from `get_changes_since(W)`
     /// covers everything this host hasn't acked.
@@ -149,10 +239,21 @@ pub(crate) struct MailboxHostState {
 
 impl MailboxHostState {
     pub(crate) fn from_row(row: MailboxHostRow) -> Self {
+        let legacy_done = row.slots.get(&MailboxSlot::Legacy).is_some_and(|s| s.done);
+        let days = row
+            .slots
+            .iter()
+            .filter_map(|(slot, st)| match slot {
+                MailboxSlot::Day(d) => Some((*d, *st)),
+                MailboxSlot::Legacy => None,
+            })
+            .collect();
         Self {
             cursor: row.cursor,
             epoch: row.epoch,
             acked_version: row.acked_version,
+            legacy_done,
+            days,
             ..Self::default()
         }
     }
@@ -162,6 +263,40 @@ impl MailboxHostState {
             cursor: self.cursor,
             epoch: self.epoch,
             acked_version: self.acked_version,
+            slots: Default::default(),
+        }
+    }
+
+    /// `(cursor, epoch)` of one of this host's logs.
+    pub(crate) fn slot_state(&self, slot: MailboxSlot) -> (u64, Option<u64>) {
+        match slot {
+            MailboxSlot::Legacy => (self.cursor, self.epoch),
+            MailboxSlot::Day(d) => self
+                .days
+                .get(&d)
+                .map(|s| (s.cursor, s.epoch))
+                .unwrap_or((0, None)),
+        }
+    }
+
+    fn set_slot_state(&mut self, slot: MailboxSlot, cursor: u64, epoch: Option<u64>) {
+        match slot {
+            MailboxSlot::Legacy => {
+                self.cursor = cursor;
+                self.epoch = epoch;
+            }
+            MailboxSlot::Day(d) => {
+                let st = self.days.entry(d).or_default();
+                st.cursor = cursor;
+                st.epoch = epoch;
+            }
+        }
+    }
+
+    fn mark_slot_done(&mut self, slot: MailboxSlot) {
+        match slot {
+            MailboxSlot::Legacy => self.legacy_done = true,
+            MailboxSlot::Day(d) => self.days.entry(d).or_default().done = true,
         }
     }
 
@@ -173,7 +308,25 @@ impl MailboxHostState {
         self.heal = None;
         self.drain_in_flight = false;
         self.drain_applied = 0;
+        self.drain_slots.clear();
     }
+
+    /// Leave the drain session without finishing it (the next drain starts
+    /// again from the persisted cursors).
+    fn abandon_drain(&mut self) {
+        self.drain_in_flight = false;
+        self.drain_slots.clear();
+    }
+}
+
+/// What issuing the next fetch of a host's drain session did.
+enum DrainStep {
+    /// A fetch is in flight.
+    Sent,
+    /// Every log of the session is walked: finish the session.
+    Exhausted,
+    /// The host or group is gone; the session was dropped.
+    Abandoned,
 }
 
 /// Apply persisted host rows to a group (startup / join). Hosts already in
@@ -206,6 +359,7 @@ pub(crate) enum MailboxTaskMsg {
     DrainPageDone {
         effective_topic: String,
         host: PeerId,
+        slot: MailboxSlot,
         last_seq: u64,
         epoch: u64,
         applied: u64,
@@ -369,11 +523,13 @@ pub(crate) struct DrainPageOutcome {
     pub last_seq: u64,
 }
 
-/// Where a drain page persists its cursor: the host's row, plus the legacy
+/// Where a drain page persists its cursor: the (host, day) row for a day
+/// log; for the pre-rotation log the host's row, plus the legacy
 /// single-relay keys when the host is the primary relay (so an older binary
-/// opening this database sees a coherent cursor).
+/// opening this database sees a coherent cursor for the log it knows).
 pub(crate) struct CursorSink<'a> {
     pub host: &'a str,
+    pub slot: MailboxSlot,
     pub mirror_legacy: bool,
 }
 
@@ -383,9 +539,16 @@ async fn persist_cursor(
     cursor: u64,
     epoch: u64,
 ) -> Result<(), sea_orm::DbErr> {
-    shadow::set_mailbox_host_cursor(db, sink.host, cursor, epoch).await?;
-    if sink.mirror_legacy {
-        shadow::set_mailbox_cursor(db, cursor, epoch).await?;
+    match sink.slot {
+        MailboxSlot::Day(d) => {
+            shadow::set_mailbox_host_day_cursor(db, sink.host, d, cursor, epoch).await?;
+        }
+        MailboxSlot::Legacy => {
+            shadow::set_mailbox_host_cursor(db, sink.host, cursor, epoch).await?;
+            if sink.mirror_legacy {
+                shadow::set_mailbox_cursor(db, cursor, epoch).await?;
+            }
+        }
     }
     Ok(())
 }
@@ -610,7 +773,7 @@ impl EngineRunner {
         let row = h.row();
         let from_legacy = h.from_legacy;
         let db = g.db.clone();
-        match shadow::put_mailbox_host_row(&db, &host.to_string(), row).await {
+        match shadow::put_mailbox_host_row(&db, &host.to_string(), &row).await {
             Ok(()) => {
                 if from_legacy && let Err(e) = shadow::set_mailbox_hosts_migrated(&db).await {
                     tracing::warn!("failed to record mailbox migration: {e}");
@@ -800,7 +963,10 @@ impl EngineRunner {
             return;
         }
         let mailbox_key = gk.mailbox_key();
+        // AAD binds the stable effective topic (never sent); every host files
+        // the entry under today's rotating relay id.
         let topic_name = g.topic_name.clone();
+        let relay_log = g.relay_ids.id(crate::relay_id::current_period());
 
         let Ok(plaintext) = serde_json::to_vec(changeset) else {
             return;
@@ -816,7 +982,7 @@ impl EngineRunner {
         let ciphertext = b64::encode(&sealed.ciphertext);
         for host in targets {
             let request = MailboxRequest::Append {
-                topic: topic_name.clone(),
+                topic: relay_log.clone(),
                 nonce: nonce.clone(),
                 ciphertext: ciphertext.clone(),
             };
@@ -910,17 +1076,85 @@ impl EngineRunner {
             return;
         }
         let topic_name = g.topic_name.clone();
+        let db = g.db.clone();
         let Some(h) = g.mailbox_hosts.get_mut(&host) else {
             return;
         };
         if h.drain_in_flight || h.refused {
             return;
         }
+        let now = crate::relay_id::current_period();
+        // Days that left every drain window are never fetched again: forget
+        // them (memory now, disk off-loop — a stale row is harmless).
+        let floor = *crate::relay_id::RelayIds::drain_periods(now).start();
+        let before = h.days.len();
+        h.days.retain(|d, _| *d >= floor);
+        if h.days.len() != before {
+            tokio::spawn(async move {
+                if let Err(e) = shadow::prune_mailbox_host_days(&db, floor).await {
+                    tracing::debug!("failed to prune old mailbox day rows: {e}");
+                }
+            });
+        }
         h.drain_in_flight = true;
         h.drain_applied = 0;
-        let after_seq = h.cursor;
+        h.drain_slots = plan_host_drain(h, now);
+        let drains_legacy = h.drain_slots.front() == Some(&MailboxSlot::Legacy);
+        tracing::debug!(
+            topic = %short_topic(effective_topic),
+            %host,
+            logs = h.drain_slots.len(),
+            "mailbox drain: starting"
+        );
+        // Upgrade cleanup, tied to the one-shot pre-rotation drain on the
+        // primary relay (this device used the relay before ids rotated): drop
+        // the push-token row the old version registered under the stable
+        // topic, so it neither eats the relay's per-peer cap nor keeps a
+        // long-lived group name in its token store. The relay sees the topic
+        // once more here, as it does for the legacy fetch itself.
+        if drains_legacy && self.mailbox_relay_peer() == Some(host) {
+            self.unregister_push_token_for_topic(host, &topic_name);
+        }
+        if let DrainStep::Exhausted = self.issue_drain_fetch(effective_topic, host)
+            && let Some(h) = self
+                .groups
+                .get_mut(effective_topic)
+                .and_then(|g| g.mailbox_hosts.get_mut(&host))
+        {
+            // Cannot happen (tomorrow's log is never done); stay safe.
+            h.abandon_drain();
+        }
+    }
+
+    /// Send the fetch for the front log of a host's drain session.
+    fn issue_drain_fetch(&mut self, effective_topic: &str, host: PeerId) -> DrainStep {
+        let reachable = self.mailbox_active_hosts().contains(&host);
+        let Some(g) = self.groups.get_mut(effective_topic) else {
+            return DrainStep::Abandoned;
+        };
+        let Some(h) = g.mailbox_hosts.get_mut(&host) else {
+            return DrainStep::Abandoned;
+        };
+        if !h.drain_in_flight {
+            // The session was dropped meanwhile (host lost, fetch failed).
+            return DrainStep::Abandoned;
+        }
+        let Some(&slot) = h.drain_slots.front() else {
+            return DrainStep::Exhausted;
+        };
+        if !reachable {
+            // Host gone mid-session: the next drain restarts from the
+            // persisted cursors.
+            h.abandon_drain();
+            return DrainStep::Abandoned;
+        }
+        let (after_seq, _) = h.slot_state(slot);
+        let log = match slot {
+            MailboxSlot::Legacy => g.topic_name.clone(),
+            MailboxSlot::Day(d) => g.relay_ids.id(d),
+        };
         let request = MailboxRequest::Fetch {
-            topic: topic_name,
+            topic: log,
             after_seq,
             max_entries: DRAIN_PAGE_MAX_ENTRIES,
             max_bytes: DRAIN_PAGE_MAX_BYTES,
@@ -928,6 +1162,7 @@ impl EngineRunner {
         tracing::debug!(
             topic = %short_topic(effective_topic),
             %host,
+            ?slot,
             after_seq,
             "mailbox drain: fetching"
         );
@@ -936,8 +1171,54 @@ impl EngineRunner {
             .behaviour_mut()
             .mailbox
             .send_request(&host, request);
-        self.pending_mailbox_fetches
-            .insert(request_id, (effective_topic.to_string(), host, after_seq));
+        self.pending_mailbox_fetches.insert(
+            request_id,
+            MailboxFetchCtx {
+                effective_topic: effective_topic.to_string(),
+                host,
+                slot,
+                after_seq,
+            },
+        );
+        DrainStep::Sent
+    }
+
+    /// Issue the session's next fetch, or finish the session when every log
+    /// is walked.
+    async fn continue_host_drain(&mut self, effective_topic: &str, host: PeerId) {
+        if let DrainStep::Exhausted = self.issue_drain_fetch(effective_topic, host) {
+            self.finish_mailbox_drain(effective_topic, host).await;
+        }
+    }
+
+    /// The session's front log is fully drained (nothing past the cursor),
+    /// or a pre-rotation log the host does not serve. Mark it done if it has
+    /// closed (no honest peer appends to it any more), then move on.
+    async fn complete_drain_slot(&mut self, effective_topic: &str, host: PeerId) {
+        let now = crate::relay_id::current_period();
+        let Some(g) = self.groups.get_mut(effective_topic) else {
+            return;
+        };
+        let db = g.db.clone();
+        let Some(h) = g.mailbox_hosts.get_mut(&host) else {
+            return;
+        };
+        if let Some(slot) = h.drain_slots.pop_front() {
+            let closed = match slot {
+                MailboxSlot::Legacy => true,
+                MailboxSlot::Day(d) => crate::relay_id::RelayIds::period_is_closed(d, now),
+            };
+            if closed {
+                h.mark_slot_done(slot);
+                if let Err(e) =
+                    shadow::set_mailbox_host_slot_done(&db, &host.to_string(), slot).await
+                {
+                    // Harmless: the log is simply fetched again next time.
+                    tracing::debug!("failed to mark mailbox log done: {e}");
+                }
+            }
+        }
+        self.continue_host_drain(effective_topic, host).await;
     }
 
     /// Sync-context variant for the reservation-accepted / host-identified
@@ -961,7 +1242,7 @@ impl EngineRunner {
         self.pending_mailbox_appends
             .retain(|_, ctx| ctx.host != host);
         self.pending_mailbox_fetches
-            .retain(|_, (_, h, _)| *h != host);
+            .retain(|_, ctx| ctx.host != host);
         for g in self.groups.values_mut() {
             if let Some(h) = g.mailbox_hosts.get_mut(&host) {
                 h.deactivate();
@@ -1264,11 +1545,8 @@ impl EngineRunner {
             } => {
                 if let Some(ctx) = self.pending_mailbox_appends.remove(&request_id) {
                     self.handle_append_response(ctx, response).await;
-                } else if let Some((topic, host, after_seq)) =
-                    self.pending_mailbox_fetches.remove(&request_id)
-                {
-                    self.handle_fetch_response(&topic, host, after_seq, response)
-                        .await;
+                } else if let Some(ctx) = self.pending_mailbox_fetches.remove(&request_id) {
+                    self.handle_fetch_response(ctx, response).await;
                 }
             }
             request_response::Event::Message {
@@ -1280,16 +1558,29 @@ impl EngineRunner {
                 connection_id,
             } => {
                 let groups = &self.groups;
+                let now = crate::relay_id::current_period();
                 match self.mailbox_host.as_mut() {
                     // Host role: admit (rate gate, own-group check) and hand
                     // the store work to the host's workers; the response
                     // comes back on `mailbox_host_rx`.
-                    Some(host) => host.handle_request(peer, connection_id, request, channel, |t| {
-                        groups
-                            .values()
-                            .find(|g| g.topic_name == t)
-                            .and_then(|g| g.group_key.as_ref().map(|k| k.mailbox_key()))
-                    }),
+                    Some(host) => host.handle_request(
+                        peer,
+                        connection_id,
+                        request,
+                        channel,
+                        |log, is_append| {
+                            host_group_lookup(
+                                groups.values().filter_map(|g| {
+                                    g.group_key
+                                        .as_ref()
+                                        .map(|k| (&g.relay_ids, g.topic_name.as_str(), k))
+                                }),
+                                log,
+                                is_append,
+                                now,
+                            )
+                        },
+                    ),
                     // Not a host: drop it (the channel closes unanswered),
                     // as every client always has.
                     None => tracing::debug!("ignoring inbound mailbox request from {peer}"),
@@ -1317,20 +1608,19 @@ impl EngineRunner {
                     {
                         h.heal = None;
                     }
-                } else if let Some((topic, host, _)) =
-                    self.pending_mailbox_fetches.remove(&request_id)
-                {
+                } else if let Some(ctx) = self.pending_mailbox_fetches.remove(&request_id) {
                     tracing::debug!(
-                        topic = %short_topic(&topic),
-                        %host,
+                        topic = %short_topic(&ctx.effective_topic),
+                        host = %ctx.host,
+                        slot = ?ctx.slot,
                         "mailbox fetch failed: {error}"
                     );
                     if let Some(h) = self
                         .groups
-                        .get_mut(&topic)
-                        .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                        .get_mut(&ctx.effective_topic)
+                        .and_then(|g| g.mailbox_hosts.get_mut(&ctx.host))
                     {
-                        h.drain_in_flight = false;
+                        h.abandon_drain();
                     }
                 }
             }
@@ -1425,14 +1715,31 @@ impl EngineRunner {
         }
     }
 
-    async fn handle_fetch_response(
-        &mut self,
-        effective_topic: &str,
-        host: PeerId,
-        after_seq: u64,
-        response: MailboxResponse,
-    ) {
-        let mirror = self.mailbox_relay_peer() == Some(host);
+    async fn handle_fetch_response(&mut self, ctx: MailboxFetchCtx, response: MailboxResponse) {
+        let MailboxFetchCtx {
+            effective_topic,
+            host,
+            slot,
+            after_seq,
+        } = ctx;
+        let effective_topic = effective_topic.as_str();
+        // The response must belong to the host session's front log; anything
+        // else is a leftover of an abandoned session — drop it.
+        let front_matches = self
+            .groups
+            .get(effective_topic)
+            .and_then(|g| g.mailbox_hosts.get(&host))
+            .is_some_and(|h| h.drain_in_flight && h.drain_slots.front() == Some(&slot));
+        if !front_matches {
+            tracing::debug!(
+                topic = %short_topic(effective_topic),
+                %host,
+                ?slot,
+                "ignoring stale mailbox fetch response"
+            );
+            return;
+        }
+        let mirror = slot == MailboxSlot::Legacy && self.mailbox_relay_peer() == Some(host);
         let entries = match response {
             MailboxResponse::Entries {
                 entries,
@@ -1445,7 +1752,7 @@ impl EngineRunner {
                     .groups
                     .get(effective_topic)
                     .and_then(|g| g.mailbox_hosts.get(&host))
-                    .and_then(|h| h.epoch);
+                    .and_then(|h| h.slot_state(slot).1);
                 if fetch_gap_detected(
                     after_seq,
                     stored_epoch,
@@ -1456,6 +1763,7 @@ impl EngineRunner {
                     tracing::warn!(
                         topic = %short_topic(effective_topic),
                         %host,
+                        ?slot,
                         after_seq,
                         first_retained_seq,
                         latest_seq,
@@ -1471,12 +1779,12 @@ impl EngineRunner {
                     let new_cursor = first_retained_seq.saturating_sub(1);
                     if let Some(g) = self.groups.get_mut(effective_topic) {
                         if let Some(h) = g.mailbox_hosts.get_mut(&host) {
-                            h.cursor = new_cursor;
-                            h.epoch = Some(epoch);
+                            h.set_slot_state(slot, new_cursor, Some(epoch));
                         }
                         let db = g.db.clone();
                         let sink = CursorSink {
                             host: &host.to_string(),
+                            slot,
                             mirror_legacy: mirror,
                         };
                         if let Err(e) = persist_cursor(&db, &sink, new_cursor, epoch).await {
@@ -1490,13 +1798,14 @@ impl EngineRunner {
                         .get_mut(effective_topic)
                         .and_then(|g| g.mailbox_hosts.get_mut(&host))
                 {
-                    // First-ever drain: adopt the epoch (persisted with the
-                    // cursor once the page applies).
-                    h.epoch = Some(epoch);
+                    // First-ever drain of this log: adopt the epoch
+                    // (persisted with the cursor once a page applies).
+                    let (cursor, _) = h.slot_state(slot);
+                    h.set_slot_state(slot, cursor, Some(epoch));
                 }
 
                 if entries.is_empty() {
-                    self.finish_mailbox_drain(effective_topic, host).await;
+                    self.complete_drain_slot(effective_topic, host).await;
                     return;
                 }
                 (entries, epoch, truncated)
@@ -1506,14 +1815,21 @@ impl EngineRunner {
                     topic = %short_topic(effective_topic),
                     %host,
                     ?kind,
+                    ?slot,
                     "mailbox fetch rejected: {message}"
                 );
+                if kind == MailboxErrorKind::Disabled && slot == MailboxSlot::Legacy {
+                    // A host that only knows relay ids (a member host) does
+                    // not serve the pre-rotation log: nothing to finish there.
+                    self.complete_drain_slot(effective_topic, host).await;
+                    return;
+                }
                 if let Some(h) = self
                     .groups
                     .get_mut(effective_topic)
                     .and_then(|g| g.mailbox_hosts.get_mut(&host))
                 {
-                    h.drain_in_flight = false;
+                    h.abandon_drain();
                     if kind == MailboxErrorKind::Disabled {
                         h.refused = true;
                     }
@@ -1527,7 +1843,7 @@ impl EngineRunner {
                     .get_mut(effective_topic)
                     .and_then(|g| g.mailbox_hosts.get_mut(&host))
                 {
-                    h.drain_in_flight = false;
+                    h.abandon_drain();
                 }
                 return;
             }
@@ -1570,6 +1886,7 @@ impl EngineRunner {
                 epoch,
                 &CursorSink {
                     host: &host_key,
+                    slot,
                     mirror_legacy: mirror,
                 },
             )
@@ -1578,6 +1895,7 @@ impl EngineRunner {
                 .send(MailboxTaskMsg::DrainPageDone {
                     effective_topic: topic,
                     host,
+                    slot,
                     last_seq: outcome.last_seq,
                     epoch,
                     applied: outcome.applied,
@@ -1595,6 +1913,7 @@ impl EngineRunner {
             MailboxTaskMsg::DrainPageDone {
                 effective_topic,
                 host,
+                slot,
                 last_seq,
                 epoch,
                 applied,
@@ -1607,56 +1926,28 @@ impl EngineRunner {
                     .get_mut(&effective_topic)
                     .and_then(|g| g.mailbox_hosts.get_mut(&host))
                 {
-                    h.cursor = h.cursor.max(last_seq);
-                    h.epoch = Some(epoch);
+                    let (cursor, _) = h.slot_state(slot);
+                    h.set_slot_state(slot, cursor.max(last_seq), Some(epoch));
                     h.drain_applied += applied;
                 }
                 if tampered {
                     self.trigger_group_reconcile(&effective_topic).await;
                 }
-                let next = self.groups.get(&effective_topic).and_then(|g| {
-                    g.mailbox_hosts
-                        .get(&host)
-                        .map(|h| (g.topic_name.clone(), h.cursor))
-                });
-                if apply_failed || !truncated {
-                    if apply_failed {
-                        // Leave the session; the next wake retries from the
-                        // persisted cursor.
-                        if let Some(h) = self
-                            .groups
-                            .get_mut(&effective_topic)
-                            .and_then(|g| g.mailbox_hosts.get_mut(&host))
-                        {
-                            h.drain_in_flight = false;
-                        }
-                    } else {
-                        self.finish_mailbox_drain(&effective_topic, host).await;
+                if apply_failed {
+                    // Leave the session; the next wake retries from the
+                    // persisted cursors.
+                    if let Some(h) = self
+                        .groups
+                        .get_mut(&effective_topic)
+                        .and_then(|g| g.mailbox_hosts.get_mut(&host))
+                    {
+                        h.abandon_drain();
                     }
-                    return;
-                }
-                // Next page. Re-arm the fetch from the advanced cursor.
-                let reachable = self.mailbox_active_hosts().contains(&host);
-                if let (Some((topic_name, after_seq)), true) = (next, reachable) {
-                    let request = MailboxRequest::Fetch {
-                        topic: topic_name,
-                        after_seq,
-                        max_entries: DRAIN_PAGE_MAX_ENTRIES,
-                        max_bytes: DRAIN_PAGE_MAX_BYTES,
-                    };
-                    let request_id = self
-                        .swarm
-                        .behaviour_mut()
-                        .mailbox
-                        .send_request(&host, request);
-                    self.pending_mailbox_fetches
-                        .insert(request_id, (effective_topic, host, after_seq));
-                } else if let Some(h) = self
-                    .groups
-                    .get_mut(&effective_topic)
-                    .and_then(|g| g.mailbox_hosts.get_mut(&host))
-                {
-                    h.drain_in_flight = false;
+                } else if truncated {
+                    // Next page of the same log, from the advanced cursor.
+                    self.continue_host_drain(&effective_topic, host).await;
+                } else {
+                    self.complete_drain_slot(&effective_topic, host).await;
                 }
             }
             MailboxTaskMsg::HealReady {
@@ -1671,7 +1962,8 @@ impl EngineRunner {
                 let Some(g) = self.groups.get_mut(&effective_topic) else {
                     return;
                 };
-                let topic_name = g.topic_name.clone();
+                // Heal chunks go to today's log, like the fast path.
+                let relay_log = g.relay_ids.id(crate::relay_id::current_period());
                 let Some(h) = g.mailbox_hosts.get_mut(&host) else {
                     return;
                 };
@@ -1696,7 +1988,7 @@ impl EngineRunner {
                 );
                 for (nonce, ciphertext) in parts {
                     let request = MailboxRequest::Append {
-                        topic: topic_name.clone(),
+                        topic: relay_log.clone(),
                         nonce,
                         ciphertext,
                     };
@@ -1769,7 +2061,7 @@ impl EngineRunner {
             .and_then(|g| g.mailbox_hosts.get_mut(&host))
         {
             Some(h) => {
-                h.drain_in_flight = false;
+                h.abandon_drain();
                 std::mem::take(&mut h.drain_applied)
             }
             None => 0,
@@ -1982,10 +2274,213 @@ mod tests {
             3,
             &CursorSink {
                 host: "relay",
+                slot: MailboxSlot::Legacy,
                 mirror_legacy: true,
             },
         )
         .await
+    }
+
+    /// Rotating logs: a page drained from one host's day log persists that
+    /// (host, day) cursor only — other days, other hosts and the
+    /// pre-rotation cursor are untouched (each log has its own seq space;
+    /// mixing them would skip entries).
+    #[tokio::test]
+    async fn drain_persists_cursor_per_host_and_day() {
+        let db = drain_test_db().await;
+        let registry = TableRegistry::new();
+        register_tasks_table(&db, &registry).await;
+        let (change_tx, _) = broadcast::channel::<ChangeNotification>(16);
+        let (notif_tx, _) = broadcast::channel::<crate::notify::Notification>(16);
+        let notif_registry = crate::registry::NotificationRegistry::new();
+        let cache = AtomicU64::new(0);
+        let entries = vec![sealed_entry(4, &changeset_for("tasks", REMOTE_SITE))];
+        let outcome = apply_drain_page(
+            &db,
+            &change_tx,
+            &registry,
+            &cache,
+            &notif_registry,
+            &notif_tx,
+            &MAILBOX_KEY,
+            TOPIC,
+            LOCAL_SITE,
+            &entries,
+            9,
+            &CursorSink {
+                host: "anchor",
+                slot: MailboxSlot::Day(500),
+                // Ignored for day logs: the legacy keys belong to the
+                // pre-rotation log.
+                mirror_legacy: true,
+            },
+        )
+        .await;
+        assert_eq!(outcome.applied, 1);
+        let (rows, _) = shadow::get_mailbox_host_rows(&db).await.unwrap();
+        let anchor = &rows.iter().find(|(h, _)| h == "anchor").unwrap().1;
+        assert_eq!(
+            anchor.slots[&MailboxSlot::Day(500)],
+            shadow::MailboxSlotState {
+                cursor: 4,
+                epoch: Some(9),
+                done: false
+            }
+        );
+        assert!(!anchor.slots.contains_key(&MailboxSlot::Day(501)));
+        assert_eq!((anchor.cursor, anchor.epoch), (0, None));
+        assert!(rows.iter().all(|(h, _)| h == "anchor"));
+        assert_eq!(shadow::get_mailbox_meta(&db).await.unwrap().cursor, 0);
+
+        // Loaded back into host state, the day cursor is what the next
+        // fetch of that day starts from.
+        let h = MailboxHostState::from_row(anchor.clone());
+        assert_eq!(h.slot_state(MailboxSlot::Day(500)), (4, Some(9)));
+        assert_eq!(h.slot_state(MailboxSlot::Day(501)), (0, None));
+        assert_eq!(h.slot_state(MailboxSlot::Legacy), (0, None));
+    }
+
+    #[test]
+    fn drain_plan_walks_unfinished_logs_oldest_first() {
+        use crate::relay_id::MAILBOX_LOOKBACK_DAYS;
+        let now = 1000;
+        // Fresh host: every day of the window, no pre-rotation log.
+        let mut h = MailboxHostState::default();
+        let plan: Vec<MailboxSlot> = plan_host_drain(&h, now).into();
+        assert_eq!(plan.len() as u64, MAILBOX_LOOKBACK_DAYS + 2);
+        assert_eq!(plan[0], MailboxSlot::Day(now - MAILBOX_LOOKBACK_DAYS));
+        assert_eq!(*plan.last().unwrap(), MailboxSlot::Day(now + 1));
+        assert!(plan.windows(2).all(|w| w[0] < w[1]));
+
+        // Finished days are skipped; a pre-rotation log this device drained
+        // before (epoch known, e.g. migrated from the single-relay keys) is
+        // walked first; a finished one is not.
+        for p in (now - MAILBOX_LOOKBACK_DAYS)..=(now - 2) {
+            h.days.insert(
+                p,
+                shadow::MailboxSlotState {
+                    cursor: 3,
+                    epoch: Some(1),
+                    done: true,
+                },
+            );
+        }
+        h.cursor = 11;
+        h.epoch = Some(5);
+        let plan: Vec<MailboxSlot> = plan_host_drain(&h, now).into();
+        assert_eq!(
+            plan,
+            vec![
+                MailboxSlot::Legacy,
+                MailboxSlot::Day(now - 1),
+                MailboxSlot::Day(now),
+                MailboxSlot::Day(now + 1)
+            ]
+        );
+        assert_eq!(h.slot_state(MailboxSlot::Legacy), (11, Some(5)));
+        h.legacy_done = true;
+        assert!(!plan_host_drain(&h, now).contains(&MailboxSlot::Legacy));
+        // No epoch = this device never drained the stable-topic log on this
+        // host: nothing to finish, and fetching it would show the topic.
+        h.legacy_done = false;
+        h.epoch = None;
+        assert!(!plan_host_drain(&h, now).contains(&MailboxSlot::Legacy));
+        // Tomorrow is never closed, so a plan is never empty.
+        assert!(!crate::relay_id::RelayIds::period_is_closed(now + 1, now));
+        assert!(!crate::relay_id::RelayIds::period_is_closed(now - 1, now));
+        assert!(crate::relay_id::RelayIds::period_is_closed(now - 2, now));
+    }
+
+    /// Member host (own-groups mode): a rotating relay id maps back to the
+    /// host's own group for today and yesterday (appends) and the whole
+    /// drain window (fetches); another group's id, the effective topic and
+    /// ids too far from the host's clock are refused. The returned AAD is
+    /// the effective topic, so a member's sealed entry stored under the
+    /// relay id passes the host's decrypt-to-prove-membership check.
+    #[tokio::test]
+    async fn member_host_maps_rotating_ids_to_its_own_groups_only() {
+        use crate::relay_id::{MAILBOX_LOOKBACK_DAYS, RelayIds};
+        let mine = GroupKey::from_passphrase("pw-mine", "household");
+        let mine_topic = mine.derive_topic("household");
+        let mine_ids = RelayIds::new(Some(&mine), &mine_topic);
+        let other = GroupKey::from_passphrase("pw-other", "household");
+        let other_ids = RelayIds::new(Some(&other), &other.derive_topic("household"));
+        let groups = || [(&mine_ids, mine_topic.as_str(), &mine)];
+        let now = 20_000;
+
+        for day in [now, now - 1, now + 1] {
+            let got = host_group_lookup(groups(), &mine_ids.id(day), true, now)
+                .unwrap_or_else(|| panic!("append under day {day} refused"));
+            assert_eq!(got, (mine.mailbox_key(), mine_topic.clone()));
+        }
+        // Not a member of that group: refused for append and fetch.
+        for day in [now, now - 1] {
+            assert!(host_group_lookup(groups(), &other_ids.id(day), true, now).is_none());
+            assert!(host_group_lookup(groups(), &other_ids.id(day), false, now).is_none());
+        }
+        // The stable topic is never a log name a host recognises.
+        assert!(host_group_lookup(groups(), &mine_topic, true, now).is_none());
+        assert!(host_group_lookup(groups(), &mine_topic, false, now).is_none());
+        // An old day: no honest sender appends to it any more, but a member
+        // coming back may still drain it.
+        let old = mine_ids.id(now - 5);
+        assert!(host_group_lookup(groups(), &old, true, now).is_none());
+        assert!(host_group_lookup(groups(), &old, false, now).is_some());
+        let oldest = mine_ids.id(now - MAILBOX_LOOKBACK_DAYS - 1);
+        assert!(host_group_lookup(groups(), &oldest, false, now).is_some());
+        assert!(
+            host_group_lookup(
+                groups(),
+                &mine_ids.id(now - MAILBOX_LOOKBACK_DAYS - 2),
+                false,
+                now
+            )
+            .is_none()
+        );
+        assert!(host_group_lookup(groups(), &mine_ids.id(now + 3), false, now).is_none());
+
+        // The full admission path: an entry a member sealed (AAD = effective
+        // topic) and appended under yesterday's relay id is stored under that
+        // id; the same entry sealed by a non-member is refused.
+        let store = crate::mailbox_host::store::MailboxStore::open(
+            ":memory:",
+            crate::mailbox_host::store::MailboxLimits {
+                ttl: std::time::Duration::from_secs(3600),
+                max_entry_bytes: 1 << 20,
+                max_topic_entries: 100,
+                max_topic_bytes: 1 << 24,
+                max_total_bytes: 1 << 26,
+            },
+        )
+        .await
+        .unwrap();
+        let yesterday = mine_ids.id(now - 1);
+        let job = |key: &[u8; 32], aad: &str| {
+            let sealed = mailbox_seal::seal(key, aad, b"changeset").unwrap();
+            crate::mailbox_host::HostJob::Append {
+                topic: yesterday.clone(),
+                nonce: b64::encode(&sealed.nonce),
+                ciphertext: b64::encode(&sealed.ciphertext),
+                verify: host_group_lookup(groups(), &yesterday, true, now),
+            }
+        };
+        let ok = crate::mailbox_host::execute(&store, job(&mine.mailbox_key(), &mine_topic)).await;
+        assert!(
+            matches!(ok, MailboxResponse::Appended { seq: 1, .. }),
+            "{ok:?}"
+        );
+        let other_topic = other.derive_topic("household");
+        let bad =
+            crate::mailbox_host::execute(&store, job(&other.mailbox_key(), &other_topic)).await;
+        assert!(matches!(bad, MailboxResponse::Error { .. }), "{bad:?}");
+        // Sealed with the right key but bound to the relay id instead of the
+        // topic (a client that got the AAD wrong) does not verify either.
+        let wrong_aad =
+            crate::mailbox_host::execute(&store, job(&mine.mailbox_key(), &yesterday)).await;
+        assert!(
+            matches!(wrong_aad, MailboxResponse::Error { .. }),
+            "{wrong_aad:?}"
+        );
     }
 
     /// #104 REGRESSION — a drained entry whose changeset targets a table the

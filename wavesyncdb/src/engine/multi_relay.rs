@@ -16,6 +16,11 @@
 //!   primary, the old primary becomes a secondary that is redialed in the
 //!   background). Nothing waits for a dial or a reservation round trip.
 //!
+//! Every name a secondary sees is a rotating relay id (`relay_id`), exactly
+//! as on the primary: presence under yesterday's and today's ids,
+//! `PeerJoined` matched back to a group by id, push tokens for the whole
+//! registration horizon (aged-out ids unregistered), re-sent on a day change.
+//!
 //! Deliberately NOT multi-homed in this round: the mailbox (appends and
 //! drains go to the primary only, so the mailbox epoch/cursor semantics are
 //! unchanged; a promotion moves the mailbox exactly like a fallback rotation
@@ -57,6 +62,8 @@ pub(crate) struct ExtraRelay {
     /// Topics whose push token was sent to this relay on the current
     /// connection (fire-and-forget; cleared on disconnect or token change).
     pub(crate) push_registered: std::collections::HashSet<String>,
+    /// Aged-out push ids already unregistered on the current connection.
+    pub(crate) push_swept: std::collections::HashSet<String>,
 }
 
 impl ExtraRelay {
@@ -71,6 +78,7 @@ impl ExtraRelay {
             failures: 0,
             next_dial_at: tokio::time::Instant::now(),
             push_registered: std::collections::HashSet::new(),
+            push_swept: std::collections::HashSet::new(),
         }
     }
 
@@ -516,7 +524,9 @@ impl EngineRunner {
     }
 
     /// Push-token registration on every connected secondary, for every
-    /// group topic not yet sent on that connection. Fire-and-forget: a lost
+    /// group push id (rotating relay ids over the registration horizon, as
+    /// on the primary) not yet sent on that connection; aged-out ids sent
+    /// on this connection are unregistered. Fire-and-forget: a lost
     /// registration is resent after the next reconnect of that relay.
     pub(super) fn register_push_tokens_on_extra_relays(&mut self) {
         let Some((platform, token)) = self.push_token.clone() else {
@@ -527,12 +537,33 @@ impl EngineRunner {
             "Apns" => push_protocol::PushPlatform::Apns,
             _ => return,
         };
-        let topics: Vec<String> = self.groups.values().map(|g| g.topic_name.clone()).collect();
+        let (topics, stale) = self.relay_push_ids();
         for i in 0..self.extra_relays.len() {
             if self.extra_relays[i].state == ExtraRelayState::Disconnected {
                 continue;
             }
             let pid = self.extra_relays[i].peer_id;
+            // Ids that aged out of the horizon since they were sent on this
+            // connection, plus the group-wide stale window (rows left by an
+            // earlier run). Swept once per connection.
+            let sweep: Vec<String> = self.extra_relays[i]
+                .push_registered
+                .iter()
+                .filter(|t| !topics.contains(t))
+                .cloned()
+                .chain(stale.iter().cloned())
+                .collect();
+            for topic in sweep {
+                if !self.extra_relays[i].push_swept.insert(topic.clone()) {
+                    continue;
+                }
+                self.extra_relays[i].push_registered.remove(&topic);
+                let req = push_protocol::PushRequest::UnregisterToken {
+                    topic,
+                    token: token.clone(),
+                };
+                self.swarm.behaviour_mut().push.send_request(&pid, req);
+            }
             for topic in &topics {
                 if !self.extra_relays[i].push_registered.insert(topic.clone()) {
                     continue;

@@ -49,6 +49,7 @@ pub mod protocol;
 pub mod reconcile;
 pub mod registry;
 pub(crate) mod rejection;
+pub mod relay_id;
 pub mod synced_model;
 pub mod synced_table;
 

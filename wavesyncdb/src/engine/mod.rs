@@ -1176,8 +1176,9 @@ async fn run_engine(
         None => topic_name.clone(),
     };
 
-    // Determine rendezvous namespace (same as effective_topic — already PSK-derived)
-    let rendezvous_namespace = effective_topic.clone();
+    // Relay-facing ids (rendezvous namespace, presence, mailbox logs, push
+    // topics) rotate daily and never equal the effective topic.
+    let relay_ids = crate::relay_id::RelayIds::new(group_key.as_ref(), &effective_topic);
 
     let push_token = config.push_token.clone();
     let database_url = config.database_url.clone();
@@ -1232,7 +1233,7 @@ async fn run_engine(
         registry_ready,
         registry_is_ready: false,
         group_key,
-        rendezvous_namespace,
+        relay_ids,
         rendezvous_registered: false,
         rejected_peers: std::collections::HashMap::new(),
         verified_peers: std::collections::HashSet::new(),
@@ -1297,6 +1298,8 @@ async fn run_engine(
         push_token_skip_logged: false,
         push_registered_topics: std::collections::HashSet::new(),
         push_pending_registrations: std::collections::HashMap::new(),
+        push_stale_swept: std::collections::HashSet::new(),
+        relay_period: crate::relay_id::current_period(),
         pending_push_reqs: std::collections::HashMap::new(),
         pending_mailbox_appends: std::collections::HashMap::new(),
         pending_mailbox_fetches: std::collections::HashMap::new(),
@@ -1388,8 +1391,11 @@ pub(crate) struct GroupState {
     pub(crate) registry_ready: Arc<Notify>,
     pub(crate) registry_is_ready: bool,
     pub(crate) group_key: Option<GroupKey>,
-    /// Rendezvous namespace for peer discovery (per group).
-    pub(crate) rendezvous_namespace: String,
+    /// Rotating relay-facing ids (rendezvous namespace, presence topic,
+    /// mailbox log names on every host, push topic) — see `crate::relay_id`.
+    /// No infrastructure ever sees `topic_name` (except the one-shot drain
+    /// of a pre-rotation mailbox log).
+    pub(crate) relay_ids: crate::relay_id::RelayIds,
     pub(crate) rendezvous_registered: bool,
     /// Peers rejected for THIS group: a per-group HMAC failure for a topic we
     /// hold (a spoofed / incorrect-key request — an honest peer that derived
@@ -1680,6 +1686,13 @@ struct EngineRunner {
     /// the instant a late-joined group fires its `RegisterToken`.
     pub(crate) push_pending_registrations:
         std::collections::HashMap<request_response::OutboundRequestId, String>,
+    /// Aged-out relay ids already sent an `UnregisterToken` this engine
+    /// lifetime (the relay persists the deletion, so once is enough).
+    pub(crate) push_stale_swept: std::collections::HashSet<String>,
+    /// The rotation period the relay-facing ids were last announced /
+    /// registered for. A change (midnight UTC) re-announces presence and
+    /// re-registers rendezvous under the new day's id on every relay held.
+    pub(crate) relay_period: u64,
     /// In-flight fan-out push requests, keyed by outbound request id, mapped to
     /// the `(effective_topic, db_version)` they carried (#81 Option A). A
     /// `PushAck` resolves the id to its group + changeset so that peer can be
@@ -1695,12 +1708,12 @@ struct EngineRunner {
         request_response::OutboundRequestId,
         mailbox_manager::MailboxAppendCtx,
     >,
-    /// In-flight mailbox fetches: request id -> `(effective_topic, host,
-    /// after_seq)` (the cursor the fetch was issued from, needed for the
-    /// gap predicate on the response).
+    /// In-flight mailbox fetches: request id -> group, host, log (day) and
+    /// the cursor the fetch was issued from (needed for the gap predicate
+    /// on the response).
     pub(crate) pending_mailbox_fetches: std::collections::HashMap<
         request_response::OutboundRequestId,
-        (String, libp2p::PeerId, u64),
+        mailbox_manager::MailboxFetchCtx,
     >,
     /// Connected peers that advertised the mailbox host marker in identify
     /// (M2 item 9). Removed when their last connection closes.
@@ -3112,12 +3125,17 @@ impl EngineRunner {
                     self.pex_tick();
                 },
                 _ = rendezvous_interval.tick(), if has_rendezvous => {
+                    self.maybe_rotate_relay_ids();
                     self.rendezvous_discover();
                 },
                 _ = interface_watch.tick(), if watch_interfaces => {
                     self.reconcile_quic_listeners();
                 },
                 _ = relay_reconnect.tick(), if has_relay => {
+                    // Midnight UTC: re-announce / re-register under the new
+                    // day's relay ids (primary and secondaries) before
+                    // anything else uses them.
+                    self.maybe_rotate_relay_ids();
                     self.maybe_reconnect_relay();
                     self.maintain_extra_relays();
                     // Same tick handles DCUtR retries. Both are
@@ -4430,7 +4448,15 @@ impl EngineRunner {
                             );
                             return;
                         }
-                        if *topic != self.default_group().topic_name {
+                        // The relay names the group by its rotating relay id;
+                        // accept any id of any group we hold, within the
+                        // widest window any role uses.
+                        let now = crate::relay_id::current_period();
+                        if !self
+                            .groups
+                            .values()
+                            .any(|g| g.relay_ids.match_id(topic, now).is_some())
+                        {
                             tracing::debug!(
                                 "Ignoring PeerJoined for foreign topic (ours vs theirs hash mismatch)"
                             );

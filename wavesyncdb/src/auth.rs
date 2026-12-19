@@ -43,8 +43,10 @@
 //!   member can therefore attribute a write to another `site_id` or pick one to win the
 //!   deterministic conflict tiebreak. There is no intra-group least-privilege: one
 //!   leaked passphrase grants full write authority to the whole dataset.
-//! - **Membership is not private from the relay.** The relay/rendezvous sees each
-//!   group's derived topic in cleartext and can enumerate the peers announcing on it.
+//! - **Membership is not private from the relay.** The relay/rendezvous sees a
+//!   per-day id for each group (`relay_id`, rotating daily) and can enumerate the
+//!   peers announcing on it within that day. Peer ids, IP addresses and push
+//!   tokens are stable, so an operator correlating on those can still link days.
 //!   Topic isolation hides message *content* and blocks *injection* (no key ⇒ no valid
 //!   MAC), but it does not hide *who* is in a group from infrastructure that knows the
 //!   topic string. What the Argon2id derivation adds: knowing the topic string no
@@ -116,9 +118,10 @@ impl GroupKey {
 
     /// Derive a rendezvous namespace from the effective topic name.
     ///
-    /// This reuses the topic derivation output as-is, since the effective topic
-    /// is already derived from `(user_topic, group_key)` and provides the
-    /// same namespace isolation needed for rendezvous discovery.
+    /// Returns the effective topic as-is. Note: the engine no longer
+    /// registers under this string — rendezvous, presence, mailbox and push
+    /// use rotating per-day ids (`relay_id::RelayIds`) so the relay cannot
+    /// link a group across days. Kept for API compatibility.
     pub fn derive_namespace(&self, user_topic: &str) -> String {
         self.derive_topic(user_topic)
     }
@@ -137,6 +140,16 @@ impl GroupKey {
     /// fixed test vector).
     pub(crate) fn mailbox_key(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new_derive_key("wavesyncdb-mailbox-v1");
+        hasher.update(&self.key);
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Derive the subkey for rotating relay-facing identifiers
+    /// (`relay_id::RelayIds`). Same domain-separation scheme as
+    /// [`Self::mailbox_key`]: BLAKE3 derive_key with its own frozen context,
+    /// so a relay id reveals nothing about the MAC key or the mailbox key.
+    pub(crate) fn relay_id_key(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_derive_key("wavesyncdb-relay-id-v1");
         hasher.update(&self.key);
         *hasher.finalize().as_bytes()
     }
