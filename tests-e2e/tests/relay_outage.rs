@@ -652,6 +652,30 @@ async fn member_relay_bridges_nats_impl() {
         _ => String::new(),
     };
     report.record("relay killed: alice↔bob via carol's circuit", r, note);
+
+    // The killed relay's connection lingers until QUIC's idle timeout
+    // (~30 s), so being connected right after the kill proves little. Past
+    // that, a symmetric↔cone pair with no DCUtR success can only still be
+    // connected through carol.
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let still = h
+        .peer("alice")
+        .connected_peers()
+        .await
+        .map(|v| v.iter().any(|p| p.peer_id == bob_id))
+        .unwrap_or(false);
+    let r = if still {
+        Ok(Duration::ZERO)
+    } else {
+        Err(anyhow::anyhow!(
+            "alice lost bob once the dead relay's connection timed out"
+        ))
+    };
+    report.record(
+        "40 s later (dead relay connection gone): still connected",
+        r,
+        conn_note(&h, "alice").await,
+    );
     let r = deliver(&h, "alice", "bob", "mr-a", WINDOW).await;
     report.record("relay killed: alice→bob", r, conn_note(&h, "alice").await);
     let r = deliver(&h, "bob", "alice", "mr-b", WINDOW).await;
