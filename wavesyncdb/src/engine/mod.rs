@@ -18,6 +18,8 @@ pub(crate) mod identity_handler;
 pub(crate) mod mailbox_manager;
 pub(crate) mod multi_relay;
 pub(crate) mod peer_manager;
+pub(crate) mod pex;
+pub(crate) mod pex_protocol;
 pub(crate) mod reconcile;
 pub(crate) mod relay_manager;
 pub use crate::wire::mailbox_protocol;
@@ -1195,6 +1197,7 @@ async fn run_engine(
         extra_relays: Vec::new(),
         learned_listen_addrs: HashMap::new(),
         member_peers: std::collections::HashSet::new(),
+        pex: pex::PexState::default(),
         saved_listen_ports: HashMap::new(),
         listen_port_fallbacks: std::collections::HashSet::new(),
         last_presence_announce: None,
@@ -1550,6 +1553,8 @@ struct EngineRunner {
     /// the address cache, and each gets one identify push from us when it
     /// first proves membership. Cleared on full disconnect.
     pub(crate) member_peers: std::collections::HashSet<libp2p::PeerId>,
+    /// Peer-exchange state (M2 item 6); see `pex`.
+    pub(crate) pex: pex::PexState,
     /// Listener port last saved per family (`quic4`, `quic6`, `tcp4`,
     /// `tcp6`), so the engine persists a port only when it changes. See
     /// `EngineConfig::stable_listen_port`.
@@ -2545,6 +2550,7 @@ impl EngineRunner {
         self.dcutr_retries.remove(&peer_id);
         self.learned_listen_addrs.remove(&peer_id);
         self.member_peers.remove(&peer_id);
+        self.pex_forget(&peer_id);
 
         // Clear the path classification on a *full* disconnect so a later
         // reconnect can re-establish via whatever path wins (including the
@@ -2966,6 +2972,11 @@ impl EngineRunner {
         // immediate (harmless: nothing is wanted-and-disconnected yet).
         let mut reconnect_sweep = tokio::time::interval(Duration::from_secs(5));
 
+        // Peer-exchange timers (M2 item 6): follow-up asks and the jittered
+        // ~60 s refresh. The first ask per peer happens when it passes a
+        // group check, not here.
+        let mut pex_interval = tokio::time::interval(pex::PEX_TICK);
+
         // The registry-ready notifier is awaited inside the select! arm, which
         // cannot hold a borrow of `self` across the await. Clone the default
         // group's `Arc<Notify>` out here so the arm only touches the local.
@@ -3009,6 +3020,9 @@ impl EngineRunner {
                 },
                 _ = reconnect_sweep.tick() => {
                     self.sweep_wanted_peers();
+                },
+                _ = pex_interval.tick() => {
+                    self.pex_tick();
                 },
                 _ = rendezvous_interval.tick(), if has_rendezvous => {
                     self.rendezvous_discover();
@@ -3755,6 +3769,7 @@ impl EngineRunner {
                         same_host,
                         self.config.tcp_enabled,
                     );
+                    self.pex_note_identify(peer_id, &addrs);
                     if addrs.is_empty() {
                         self.learned_listen_addrs.remove(&peer_id);
                     } else {
@@ -3834,6 +3849,9 @@ impl EngineRunner {
             }
             SwarmEvent::Behaviour(WaveSyncBehaviourEvent::AuthResult(event)) => {
                 self.handle_auth_result(event);
+            }
+            SwarmEvent::Behaviour(WaveSyncBehaviourEvent::Pex(event)) => {
+                self.handle_pex_event(event);
             }
             SwarmEvent::Behaviour(WaveSyncBehaviourEvent::AutonatServer(event)) => {
                 self.diagnostics
@@ -3990,9 +4008,9 @@ impl EngineRunner {
                     // of an inbound connection is only observed, and an
                     // inbound circuit has no dialable remote address at all.
                     // The peer's own listen addresses come from identify.
-                    if let Some((addr, kind, proven)) =
-                        endpoint_cache_entry(&endpoint, self.config.tcp_enabled)
-                    {
+                    let entry = endpoint_cache_entry(&endpoint, self.config.tcp_enabled);
+                    self.pex_note_endpoint(peer_id, entry.as_ref());
+                    if let Some((addr, kind, proven)) = entry {
                         let db = self.default_group().db.clone();
                         let peer_str = peer_id.to_string();
                         tokio::spawn(async move {

@@ -246,6 +246,9 @@ pub enum AddrKind {
     Circuit,
     /// A row written before kinds existed (the old remote-endpoint cache).
     Legacy,
+    /// Handed to us by another group member over peer exchange: a
+    /// second-hand claim, ranked below every address learned first-hand.
+    Pex,
 }
 
 impl AddrKind {
@@ -257,6 +260,7 @@ impl AddrKind {
             AddrKind::Observed => "observed",
             AddrKind::Circuit => "circuit",
             AddrKind::Legacy => "legacy",
+            AddrKind::Pex => "pex",
         }
     }
 
@@ -267,6 +271,7 @@ impl AddrKind {
             "listen" => AddrKind::Listen,
             "observed" => AddrKind::Observed,
             "circuit" => AddrKind::Circuit,
+            "pex" => AddrKind::Pex,
             _ => AddrKind::Legacy,
         }
     }
@@ -278,6 +283,7 @@ impl AddrKind {
             AddrKind::Listen => 1,
             AddrKind::Legacy => 2,
             AddrKind::Observed => 3,
+            AddrKind::Pex => 4,
             AddrKind::Circuit => 0,
         }
     }
@@ -485,9 +491,11 @@ pub async fn record_learned(
                 fail_count  = CASE WHEN $5 THEN 0 ELSE fail_count END,
                 kind = CASE
                     WHEN (CASE excluded.kind WHEN 'dialed' THEN 0 WHEN 'listen' THEN 1
-                          WHEN 'circuit' THEN 1 WHEN 'observed' THEN 2 ELSE 3 END)
+                          WHEN 'circuit' THEN 1 WHEN 'observed' THEN 2 WHEN 'pex' THEN 4
+                          ELSE 3 END)
                        < (CASE kind WHEN 'dialed' THEN 0 WHEN 'listen' THEN 1
-                          WHEN 'circuit' THEN 1 WHEN 'observed' THEN 2 ELSE 3 END)
+                          WHEN 'circuit' THEN 1 WHEN 'observed' THEN 2 WHEN 'pex' THEN 4
+                          ELSE 3 END)
                     THEN excluded.kind ELSE kind END",
             [
                 peer_id.into(),

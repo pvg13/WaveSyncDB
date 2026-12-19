@@ -457,6 +457,95 @@ async fn first_contact_relay_down() {
     first_contact_relay_down_impl().await;
 }
 
+/// Poll until `name` holds a connection to the peer `other_id`; returns the
+/// time it took and the address of that connection.
+async fn wait_connected(
+    h: &RunningHarness,
+    name: &str,
+    other_id: &str,
+    window: Duration,
+) -> Result<(Duration, String)> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(peers) = h.peer(name).connected_peers().await
+            && let Some(p) = peers.iter().find(|p| p.peer_id == other_id)
+        {
+            return Ok((start.elapsed(), p.address.clone()));
+        }
+        if start.elapsed() > window {
+            anyhow::bail!("{name} never connected to {other_id}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Scenario 6 (M2 item 6, peer exchange): three members, relay down from
+/// the start, no LAN discovery. carol (no NAT: a desktop with a reachable
+/// address) is the only member alice (cone NAT) and bob (no NAT) know —
+/// each got carol's invite hints. alice and bob have never met and were
+/// told nothing about each other.
+///
+/// * `introduced by PEX`: carol's peer-exchange answer introduces them;
+///   they connect directly.
+/// * `carol stopped`: writes still flow between alice and bob, so the
+///   connection is theirs, not a path through carol.
+async fn pex_introduces_strangers_impl() {
+    let h = WaveSyncE2eHarness::new()
+        .with_passphrase("pex-strangers")
+        .without_mdns()
+        .with_relay_down_at_start()
+        .add_peer("carol")
+        .add_peer_with_nat("alice", NatProfile::PortRestrictedConeAutoNATOk)
+        .add_peer("bob")
+        .start()
+        .await
+        .expect("harness start");
+    let mut report = Report::new("pex_introduces_strangers");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let hints = h
+        .peer("carol")
+        .connection_hints()
+        .await
+        .expect("carol's connection hints");
+    for p in ["alice", "bob"] {
+        h.peer(p)
+            .add_peer_hints(&hints)
+            .await
+            .expect("hand carol's hints");
+    }
+    let bob_id = h.peer("bob").local_peer_id().await.expect("bob's id");
+    let r = wait_connected(&h, "alice", &bob_id, WINDOW).await;
+    let note = match &r {
+        Ok((_, addr)) => format!("alice↔bob over {addr}"),
+        Err(_) => String::new(),
+    };
+    report.record(
+        "introduced by PEX (relay down, never met)",
+        r.map(|(d, _)| d),
+        format!(
+            "{note}; {}; carol: pex_served={}",
+            conn_note(&h, "alice").await,
+            h.peer("carol")
+                .diagnostics()
+                .await
+                .map(|d| d.pex_requests_served)
+                .unwrap_or(0)
+        ),
+    );
+
+    h.peer("carol").stop().await.expect("stop carol");
+    let r = deliver(&h, "alice", "bob", "pex-a", WINDOW).await;
+    report.record("carol stopped: alice→bob", r, String::new());
+    let r = deliver(&h, "bob", "alice", "pex-b", WINDOW).await;
+    report.record("carol stopped: bob→alice", r, String::new());
+    report.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pex_introduces_strangers() {
+    pex_introduces_strangers_impl().await;
+}
+
 /// Prints every row the scenarios above appended (libtest runs tests in name
 /// order with `--test-threads=1`, so this one runs last) and clears the file.
 #[test]

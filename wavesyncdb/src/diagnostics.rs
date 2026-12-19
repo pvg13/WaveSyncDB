@@ -218,6 +218,11 @@ pub(crate) struct Counters {
     /// AutoNAT v2 dial-back probes this node answered for other peers
     /// (only with `with_autonat_server(true)`).
     pub autonat_probes_served: AtomicU64,
+    /// Peer-exchange requests this node answered for group members.
+    pub pex_requests_served: AtomicU64,
+    /// Addresses learned from other members over peer exchange (after
+    /// validation).
+    pub pex_addrs_learned: AtomicU64,
 
     /// Per-bucket counts for catch-up (version-vector) round-trip latency.
     /// Each observation increments exactly ONE bucket — the smallest threshold
@@ -293,6 +298,8 @@ impl Counters {
             catchup_responses_applied: self.catchup_responses_applied.load(Ordering::Relaxed),
             relay_failovers: self.relay_failovers.load(Ordering::Relaxed),
             autonat_probes_served: self.autonat_probes_served.load(Ordering::Relaxed),
+            pex_requests_served: self.pex_requests_served.load(Ordering::Relaxed),
+            pex_addrs_learned: self.pex_addrs_learned.load(Ordering::Relaxed),
             sync_rtt_histogram: self.sync_rtt_histogram(),
         }
     }
@@ -363,6 +370,12 @@ pub struct Snapshot {
     /// See [`Counters::autonat_probes_served`].
     #[serde(default)]
     pub autonat_probes_served: u64,
+    /// See [`Counters::pex_requests_served`].
+    #[serde(default)]
+    pub pex_requests_served: u64,
+    /// See [`Counters::pex_addrs_learned`].
+    #[serde(default)]
+    pub pex_addrs_learned: u64,
     /// Catch-up round-trip-time histogram as `(le_ms, count)` pairs,
     /// `u64::MAX` marking the `+Inf` overflow bucket. Each count is the number
     /// of observations in that bucket. To get Prometheus-style cumulative 'le'

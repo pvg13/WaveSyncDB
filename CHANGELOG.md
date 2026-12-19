@@ -4,6 +4,24 @@
 
 ### Added
 
+- **Peer exchange `/wavesync/pex/1.0.0` (M2 Phase 2 item 6).** A group
+  member asks the members it is connected to for the addresses of the
+  other members THEY are connected to: once when a peer first passes the
+  group check on a connection, at +10 s and +30 s, and every ~60 s
+  (jittered). One surviving path into the group (a LAN neighbour, a cached
+  address, any relay, an invite) now rebuilds the whole mesh without the
+  relay's introductions. Requests and answers carry the group topic and a
+  MAC with the group key (over a message that names the requester, so
+  neither can be replayed elsewhere); an unknown topic is silently ignored
+  and a MAC failure rejects the peer for that group with the usual backoff.
+  Answers for a group list only that group's members on their current
+  connection (never across groups) and are bounded (16 peers × 8
+  addresses, one answer per peer and group per 5 s). Received addresses
+  are untrusted hints: validated like identify addresses, cached with the
+  new `pex` kind (`AddrKind::Pex`, ranked below every first-hand address),
+  then dialed through Noise; nothing syncs before the group check passes.
+  New diagnostics: `pex_requests_served`, `pex_addrs_learned`. Additive
+  protocol: older peers do not negotiate it and are unaffected.
 - **Peers that met before reconnect without the relay or LAN discovery
   (M2).** The peer-address cache (`_wavesync_peer_addrs`) used to hold only
   each connection's remote endpoint: a circuit through the relay, or an

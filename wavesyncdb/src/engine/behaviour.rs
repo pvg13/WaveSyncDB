@@ -10,6 +10,7 @@ use super::auth_protocol::{
     AUTH_CHALLENGE_PROTOCOL, AUTH_RESULT_PROTOCOL, AuthChallengeCodec, AuthResultCodec,
 };
 use super::mailbox_protocol::{MAILBOX_PROTOCOL, MailboxCodec};
+use super::pex_protocol::{PEX_PROTOCOL, PexCodec};
 use super::push_protocol::{PUSH_PROTOCOL, PushCodec};
 use super::snapshot_protocol::{SNAPSHOT_PROTOCOLS, SnapshotCodec};
 
@@ -51,6 +52,9 @@ mod derived {
         /// the relay. Empty by default; installed right after the swarm is
         /// built, before any connection exists.
         pub autonat_server: Toggle<autonat::v2::server::Behaviour>,
+        /// Peer exchange among group members (`/wavesync/pex/1.0.0`, see
+        /// `engine::pex`). Additive: peers without it never negotiate it.
+        pub pex: request_response::Behaviour<PexCodec>,
     }
 }
 pub use derived::{WaveSyncBehaviour, WaveSyncBehaviourEvent};
@@ -188,6 +192,10 @@ impl WaveSyncBehaviour {
             auth_result: auth_result_behaviour,
             upnp: upnp_behaviour,
             autonat_server: Toggle::from(None),
+            pex: request_response::Behaviour::new(
+                [(PEX_PROTOCOL, request_response::ProtocolSupport::Full)],
+                request_response::Config::default().with_request_timeout(Duration::from_secs(10)),
+            ),
         }
     }
 }

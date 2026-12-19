@@ -527,6 +527,9 @@ pub struct PeerSpec {
     /// Relay list (primary first, then fallbacks). `None` ⇒ the primary
     /// relay only (today's behaviour).
     pub relays: Option<Vec<RelaySlot>>,
+    /// Extra environment variables for this peer only (on top of the
+    /// harness-wide `peer_env`).
+    pub env: Vec<(String, String)>,
 }
 
 impl WaveSyncE2eHarness {
@@ -569,6 +572,7 @@ impl WaveSyncE2eHarness {
             netem: None,
             nat: None,
             relays: None,
+            env: Vec::new(),
         });
         self
     }
@@ -585,6 +589,7 @@ impl WaveSyncE2eHarness {
             netem: Some(profile),
             nat: None,
             relays: None,
+            env: Vec::new(),
         });
         self
     }
@@ -601,6 +606,7 @@ impl WaveSyncE2eHarness {
             netem: None,
             nat: Some(nat),
             relays: None,
+            env: Vec::new(),
         });
         self
     }
@@ -624,6 +630,7 @@ impl WaveSyncE2eHarness {
             netem: None,
             nat: Some(nat),
             relays: Some(relays),
+            env: Vec::new(),
         });
         self
     }
@@ -672,6 +679,23 @@ impl WaveSyncE2eHarness {
     /// container runtime keeps the last value.
     pub fn with_relay_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.relay_env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Set an extra environment variable on ONE peer container, added
+    /// before with `add_peer*` (e.g. a role only that peer runs).
+    pub fn with_env_for(
+        mut self,
+        name: &str,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let spec = self
+            .peers
+            .iter_mut()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("with_env_for: no peer named {name}"));
+        spec.env.push((key.into(), value.into()));
         self
     }
 
@@ -832,7 +856,7 @@ impl WaveSyncE2eHarness {
                 img = img.with_env_var("RELAY_FALLBACKS", fallbacks);
             }
 
-            for (key, value) in &self.peer_env {
+            for (key, value) in self.peer_env.iter().chain(spec.env.iter()) {
                 img = img.with_env_var(key.clone(), value.clone());
             }
 
@@ -1663,6 +1687,30 @@ impl RunningPeer {
             .relay)
     }
 
+    /// This peer's libp2p peer id.
+    pub async fn local_peer_id(&self) -> Result<String> {
+        Ok(http_client()
+            .get(format!("{}/peers", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<PeersResponse>()
+            .await?
+            .local_peer_id)
+    }
+
+    /// The peers this peer is connected to right now (relay included).
+    pub async fn connected_peers(&self) -> Result<Vec<ConnectedPeer>> {
+        Ok(http_client()
+            .get(format!("{}/peers", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<PeersResponse>()
+            .await?
+            .peers)
+    }
+
     /// Per-relay states (`*` marks the primary), for scenario reports.
     pub async fn relay_states(&self) -> Result<Vec<String>> {
         Ok(http_client()
@@ -1802,6 +1850,19 @@ struct PeersResponse {
     /// "Listening"]` with multi-homing.
     #[serde(default)]
     relays: Vec<String>,
+    #[serde(default)]
+    local_peer_id: String,
+    #[serde(default)]
+    peers: Vec<ConnectedPeer>,
+}
+
+/// One connected peer as reported by the test peer's `/peers` route.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ConnectedPeer {
+    pub peer_id: String,
+    /// The address the engine reports for the peer (a `/p2p-circuit`
+    /// address while the connection is relayed).
+    pub address: String,
 }
 
 /// Outcome of a simulated push wake (`POST /push_wake`). `result` mirrors
@@ -1879,6 +1940,10 @@ pub struct DiagnosticsSnapshot {
     pub relay_failovers: u64,
     #[serde(default)]
     pub autonat_probes_served: u64,
+    #[serde(default)]
+    pub pex_requests_served: u64,
+    #[serde(default)]
+    pub pex_addrs_learned: u64,
     #[serde(default)]
     pub sync_rtt_histogram: Vec<(u64, u64)>,
 }

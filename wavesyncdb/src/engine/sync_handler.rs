@@ -567,6 +567,7 @@ impl EngineRunner {
         // peer is a member, so its identify-reported listen addresses may
         // now enter the address cache.
         self.persist_learned_addrs(peer);
+        self.pex_note_member(&effective, peer);
 
         // NOTE: Do NOT update peer_db_versions here. The peer's
         // reported db_version tells us what THEY have, but we haven't
@@ -797,6 +798,7 @@ impl EngineRunner {
 
         // Passed this group's checks: see `persist_learned_addrs`.
         self.persist_learned_addrs(peer);
+        self.pex_note_member(&effective, peer);
 
         tracing::info!(
             n_changes = changeset.changes.len(),
@@ -917,7 +919,7 @@ impl EngineRunner {
     /// on repeated failures, and a later successful verify removes the entry
     /// (recovery, N6 — see `handle_version_vector_request`). Scoped to this
     /// group only; the peer may still be a valid member of other groups.
-    fn reject_peer_for_group(&mut self, effective_topic: &str, peer: libp2p::PeerId) {
+    pub(super) fn reject_peer_for_group(&mut self, effective_topic: &str, peer: libp2p::PeerId) {
         let backoff = if let Some(g) = self.groups.get_mut(effective_topic) {
             let attempts = g.rejected_peers.get(&peer).map(|r| r.attempts).unwrap_or(0) + 1;
             let dur = super::rejection_backoff(attempts);

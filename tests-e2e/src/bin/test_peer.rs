@@ -225,6 +225,12 @@ async fn peers(State(s): State<AppState>) -> impl IntoResponse {
             .iter()
             .map(|r| format!("{}{:?}", if r.primary { "*" } else { "" }, r.status))
             .collect::<Vec<_>>(),
+        "local_peer_id": status.local_peer_id.0,
+        "peers": status
+            .connected_peers
+            .iter()
+            .map(|p| serde_json::json!({ "peer_id": p.peer_id.0, "address": p.address }))
+            .collect::<Vec<_>>(),
     }))
 }
 
