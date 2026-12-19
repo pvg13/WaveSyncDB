@@ -207,6 +207,13 @@
   primary. Rotation now happens together with a dial: consecutive dials
   walk the relay list (primary, fallback, primary, …), with the backoff
   growing after each full pass (5, 10, 20, then 40 s).
+- **A push wake could report `TimedOut` although the mailbox had already
+  delivered its data.** After a suspension the engine reconnects to the
+  relay and drains the mailbox on its own; when that finished before the
+  push wake started listening, the wake never saw `MailboxDrained`. The push
+  wake now replays the entries drained since the last suspension gap (so
+  `MailboxDrained` may report the same entries twice), and a page from an
+  abandoned drain session no longer advances the next session.
 
 - e2e (`tests-e2e/tests/relay_outage.rs`): relay single-point-of-failure
   scenarios: relay killed after sync (open, cone and symmetric NAT), relay
