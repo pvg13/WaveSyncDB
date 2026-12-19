@@ -180,6 +180,7 @@ Order implied for Phase 1: item 1 with a stable listen port (fixes 3 of the 6 fa
   - `new_host_is_healed_after_old_host_vanishes` (the "relay replaced" case): A's write is on host C1; C1 dies; C2 appears; A heals the write into C2 from C2's W = 0; A leaves; B drains C2.
   - `own_group_host_stores_member_entries_only`: an outsider (other passphrase) stores 0 entries; a member's write is stored.
   - `mailbox_host_off_by_default`.
+- **Compatibility (docker e2e, images rebuilt from this tree):** `relay_mailbox` 6/6 (both-offline durability, relay restart mid-flight, ciphertext-only, TTL gap → reconcile, #107 dial steady state and offline fallback) through the per-host client against the unchanged relay; `relay_outage` 9/9 with `--include-ignored` (201.6 s); `dcutr_validation` 3/3. The relay crate is untouched, so old clients are unaffected by construction. A new client's single-relay keys migrate on first contact with the primary relay; `relay_mailbox` exercises that path from fresh databases.
 
 **Item 10: done (2026-12-19), blind mode. As built.**
 
