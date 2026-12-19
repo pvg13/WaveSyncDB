@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## v0.10.1 — 19/12/2026
+
+Crate versions: `wavesyncdb` 0.10.1, `wavesync_relay` 0.5.0,
+`wavesyncdb_derive` 0.3.1 (unchanged).
+
+Sync-correctness and hardening release. No wire-protocol, key/topic-derivation
+or on-disk-format change: 0.9.x, 0.10.0 and 0.10.1 peers sync with each other,
+and peers can be upgraded one at a time. Relay 0.5.0 serves every 0.9.x/0.10.x
+client; deploy it first, as usual. Relay operators: the mailbox metrics changed
+(see "Security (relay)"), and the bundled Grafana dashboard is updated to match.
+
+Mixed-fleet notes: the fixes are receiver-side, so a peer still on 0.10.0 keeps
+the old behaviour until it is upgraded (for example, it still rejects some
+REAL values (#121) and still skips NULL cells in catch-up (#119)). Until every
+peer is upgraded, reconcile between old and new peers may re-run on rows
+holding NULLs; this is extra traffic, not divergence.
+
 ### Fixed
 
 - **A peer can no longer make us reserve a whole frame's worth of memory
@@ -126,7 +143,11 @@
 
 No wire-protocol or on-disk-format change.
 
-### Security (relay)
+### Security (relay, `wavesync_relay` 0.5.0)
+
+MINOR bump: new configuration knobs and changed metric labels. The relay's
+frame readers also got the #129 incremental-read fix above.
+
 - **Rendezvous no longer enumerates group topics (#124).** The stock
   libp2p-rendezvous server answers a `Discover` without a namespace with the
   registrations of every namespace, and on this relay a namespace is the

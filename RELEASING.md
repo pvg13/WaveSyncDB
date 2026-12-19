@@ -108,11 +108,11 @@ Current axis values (update every release that moves one):
 
 Client ↔ relay:
 
-| | relay 0.3.x | relay 0.4.x |
-|---|---|---|
-| **lib 0.8.x** | full (no mailbox anywhere) | full (mailbox unused by client) |
-| **lib 0.9.x** | **degraded**: mailbox unsupported ⇒ reconcile-only both-offline delivery | full |
-| **lib 0.10.x** | **degraded**: mailbox unsupported ⇒ reconcile-only both-offline delivery | full |
+| | relay 0.3.x | relay 0.4.x | relay 0.5.x |
+|---|---|---|---|
+| **lib 0.8.x** | full (no mailbox anywhere) | full (mailbox unused by client) | full (mailbox unused by client) |
+| **lib 0.9.x** | **degraded**: mailbox unsupported ⇒ reconcile-only both-offline delivery | full | full |
+| **lib 0.10.x** | **degraded**: mailbox unsupported ⇒ reconcile-only both-offline delivery | full | full |
 
 Client ↔ client: **0.8.x and 0.9.x peers never pair** (snapshot protocol +
 KDF/topic both changed). All peers of a group must be on the same minor.
@@ -121,11 +121,14 @@ derivation or on-disk axis (its MINOR is for the `dioxus-ios-lifecycle`
 feature split). Upgrade every peer before shipping an app release that adds
 a column, though: the #117 unregistered-column quarantine runs on the
 receiver, so a 0.9.x receiver still loses those cells.
+0.10.1 moved no axis either; its fixes are receiver-side, so they take effect
+peer by peer as each one upgrades.
 
 ## 5. History
 
 | Version | Date | One-liner |
 |---|---|---|
+| v0.10.1 | 2026-12-19 | sync correctness + hardening: NULL sync (#119/#126), db_version stamping (#120), REAL-value HMAC (#121), ack-after-commit (#122), delete+reinsert (#128), #127/#129; relay 0.5.0 abuse fixes (#123–#125) |
 | v0.10.0 | 2026-12-18 | security + data-loss: relay-auth key leak (#118), unregistered-column quarantine (#117), dioxus-ios-lifecycle split |
 | v0.9.0 | 2026-07-20 | trigger capture, Argon2id keys, protocol 4.0.0, relay mailbox, web multi-group, iOS push round |
 | v0.8.0 | 2026-07-03 | consolidation release: July hardening wave |
