@@ -1,0 +1,134 @@
+# M2 — Relay optional
+
+> Draft plan (2026-12-19). Follows M1 ("Minimize relay dependence"), which only
+> measured and reduced relay *bytes*. M2 targets relay *dependence*: the relay
+> becomes an accelerator and a phone wake-up service, not the thing sync
+> stands on.
+
+## Problem (verified in code, 2026-12-19)
+
+With the relay down, only LAN peers (mDNS) and already-open direct connections
+keep syncing. Everything else stops:
+
+| Relay provides | Without it today |
+|---|---|
+| Introductions (AnnouncePresence → PeerList / PeerJoined) | No off-LAN discovery. `PeerJoined` is accepted only from the current relay. |
+| Circuit relay v2 + DCUtR | CGNAT / symmetric-NAT peers (relay ratio 1.000 per M1) lose sync. DCUtR needs a relayed connection to upgrade. |
+| AutoNAT server | No NAT detection (the client is AutoNAT client-only). |
+| Mailbox (both-offline durability) | Only reconcile, which needs both peers online together. |
+| Push wake (FCM/APNs) | Sleeping phones are never woken. |
+| Browser connectivity | Browsers are fully isolated: websocket to the relay is their only transport. |
+
+Other structural facts:
+- **Address cache.** `_wavesync_peer_addrs` stores the connection's *remote endpoint*. That is a circuit address through the relay, or an inbound NAT mapping. Both are usually useless once the relay is gone, so two peers that synced yesterday usually can't find each other today if the relay is down.
+- **Single relay.** One relay is active at a time; `relay_fallbacks` is round-robin failover. Peers that land on different relays never meet (presence and mailbox are per relay). The relay's PeerId is pinned in every device's config.
+- **Peers never help each other.** No relay behaviour, no AutoNAT server, no peer exchange, no forwarding of changes. Every client is a leaf; the relay is the only hub.
+- **What the relay operator can see:** group topics, membership, addresses, write timing and size. It can partition a group by withholding introductions. It cannot read data (mailbox sealed, sync HMAC'd).
+
+## Objective and principles
+
+1. **Peers that have met keep syncing without the relay**, on every network class where any direct or peer-assisted path exists.
+2. **Any group member can do what the relay does for its own group**:
+   - introduce;
+   - relay a circuit;
+   - answer AutoNAT;
+   - hold mailbox entries.
+
+   It does this opt-in and capability-gated: desktops and servers yes, phones no by default.
+3. **Relays are interchangeable and plural.** Multi-homing instead of failover, no hand-pinned single relay, and a self-hostable relay is a first-class option.
+4. **The relay learns less.** It handles only what needs a public rendezvous point or platform credentials.
+5. **Honest limit:** waking a sleeping phone needs FCM/APNs and therefore some server holding credentials. M2 makes that server replaceable (and optionally UnifiedPush on Android), not absent.
+
+## KPIs (new e2e scenarios, measured before and after)
+
+| KPI | Scenario | Target |
+|---|---|---|
+| Relay-down survival | two peers that synced before, relay killed, then writes; per NAT class (LAN, cone, symmetric) and with an IP change | cone + public: resync ≤ 60 s; symmetric: resync whenever any third member is reachable |
+| Relay-free first contact | new device joins from an invite with the relay down | works on LAN, public IP, or via a member peer-relay |
+| Split-relay convergence | members on different relays | converge (today: never meet) |
+| Relay bytes / device-day | Grafana (from M1) | further down vs v0.10.1 |
+| Browser direct ratio | browser ↔ native e2e | > 0 (today 0: always relayed) |
+
+## Phases
+
+### Phase 0: measure the single point of failure (no product change)
+- New e2e scenarios in `tests-e2e`:
+  - `relay_outage`: kill the relay mid-run, across the NAT shapes and an IP-change variant;
+  - `relay_replaced`: new relay key;
+  - `split_relays`.
+- Record the baseline in this doc. This is the M2 equivalent of M1's P0, and it decides the order of Phase 2.
+
+### Phase 1: quick wins (no wire change, additive config; ships as 0.11.x minor)
+1. **Cache dialable addresses.** Store each peer's identify-reported *listen* addresses and its observed external addresses, tagged by kind (direct / via relay X), instead of the remote endpoint.
+   - Pre-dial direct addresses first. Keep circuit addresses per relay.
+   - Directly fixes "met yesterday, relay down today" for public, UPnP and IPv6 peers.
+2. **IPv6 first.** Make sure the engine listens on and advertises global IPv6. Most mobile carriers hand out IPv6, which bypasses CGNAT entirely.
+   - Measure on the #108/#109 device days.
+   - This may be the single biggest relay-ratio reducer for cellular.
+3. **Multi-homing.**
+   - Hold reservations on up to N configured relays at once (default 2).
+   - Announce presence on all of them.
+   - Accept `PeerJoined` and PeerList from any configured relay.
+   - Kills split-relay and removes the single point of failure.
+4. **Invite-carried addresses.** The join invite (QR/link) carries the inviter's PeerId, its direct addresses and its relay list. First contact can then go straight to the inviter, with no relay on LAN or public IP. This needs a REQUESTS.md check for the Mediterranea invite API.
+5. **AutoNAT server on capable peers** (opt-in `with_autonat_server()`, default on for desktop). NAT detection then no longer needs the relay.
+
+### Phase 2: peers help each other (new additive protocols, old peers unaffected)
+6. **Peer exchange** `/wavesync/pex/1.0.0`.
+   - A group member shares the addresses of the other members it is connected to.
+   - Answers are HMAC'd with the group key, like the sync messages, and are only accepted from group members.
+   - Dialing still goes through Noise, so poisoned addresses can't impersonate anyone.
+   - Effect: one surviving path into the group (LAN, cached address, any relay) rebuilds the whole mesh.
+7. **Member relays.** Capable peers (desktop or server, opt-in) run a libp2p relay server restricted to their own group's members:
+   - access is gated by proof of group membership;
+   - strict circuit limits.
+
+   DCUtR then upgrades through the member, exactly as through the relay today, so a symmetric-NAT phone keeps syncing via a home desktop when the relay is down. This also realises #31 in its general form: choose relays by capability, and a public peer holds no reservation.
+8. **#87 gossip re-dissemination.** A member forwards changes it received to connected members that lack them, version-vector aware and with storm limits. This gives multi-hop delivery without a full mesh and without the relay fan-out.
+
+### Phase 3: durability without the relay
+9. **Mailbox server mode in the library.** Any opt-in peer (an "anchor": home desktop, NAS, small VPS) can host the mailbox protocol as a blind store; entries stay sealed.
+   - Clients append to every reachable mailbox host: the relay and any anchors.
+   - Clients drain from any of them. The mailbox epoch and cursor become per-host, so moving to a new relay re-heals instead of losing entries.
+10. **`wavesync_anchor` binary / docker image.** A headless group member or blind mailbox anyone can run. It can be the household's always-on node, and it makes "run your own infrastructure" a one-liner. Hosting the relay itself is documented the same way.
+
+### Phase 4: browsers
+11. **Browser ↔ native direct.**
+    - Native peers listen on WebRTC-direct (or WebTransport where available), so browsers dial them without a circuit.
+    - Browser ↔ browser uses WebRTC, with the relay (or a member relay) only for signaling.
+    - The browser cache pre-dial stops being gated on `relay_connected`.
+
+### Phase 5: less for the relay to know (derivation change, so a coordinated release)
+12. **Rotating rendezvous / presence / mailbox identifiers**, e.g. H(topic ‖ epoch-day) with overlap windows. The relay can no longer link a group across days.
+    - This is a derivation change: a MINOR bump plus an "upgrade all peers together" note.
+    - Batch it with any other wire change.
+13. **Separable push gateway.** Split token registration and notify from the relay role:
+    - several gateways per group;
+    - UnifiedPush option on Android (self-hostable);
+    - the gateway learns only "wake token X", not group membership.
+
+## Order and sizing
+
+| Phase | Size | Risk | Ships as |
+|---|---|---|---|
+| 0 measure | S | none | test-only |
+| 1 quick wins | M | low (additive) | 0.11.0 |
+| 2 peers help | L | medium (new protocols; peer-relay security) | 0.12.0 |
+| 3 durability | M–L | medium | 0.12.x / relay 0.6 |
+| 4 browsers | L | medium (libp2p webrtc maturity in wasm) | later |
+| 5 metadata | M | high (coordinated upgrade) | batch with next wire change |
+
+Phases 1 and 2 deliver most of "relay down ≠ no sync". Phase 3 delivers "no data lost while the relay is gone". Phases 4 and 5 close the browser and trust gaps.
+
+## Risks
+- **Battery and data on phones.** Never auto-enable member-relay, AutoNAT-server or mailbox-host roles on mobile.
+- **Peer-relay abuse.** Relay only for HMAC-proven group members, with tight limits. Reuse the #123 rate-limit work.
+- **PEX address poisoning.** Group-HMAC'd, membership-gated, Noise on dial, and a bounded number of addresses per peer.
+- **Complexity on sensitive paths** (`engine/behaviour.rs`, `connection.rs`). Each item gets its own e2e scenario before merge.
+- **libp2p 0.56 → newer** (#116) may be needed for the webrtc/wasm work. Do it as a separate step first.
+
+## Decisions needed
+- Is there an always-on device in the target deployments (Mediterranea household desktop, NAS)? That decides how much Phase 3 buys.
+- Opt-in or opt-out for member-relay and AutoNAT-server roles on desktop builds?
+- Browser priority: Phase 4 before or after Phase 3?
+- Invite format change in Mediterranea (Phase 1 item 4): acceptable?
