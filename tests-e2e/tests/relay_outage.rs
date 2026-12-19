@@ -210,13 +210,11 @@ async fn outage_after_sync(scenario: &'static str, nat: NatProfile, third: bool)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M2: restarted peers redial stale cached addresses (the QUIC listen port is ephemeral and changes every start; the cache stores the remote endpoint) — expected to pass after Phase 1 item 1 (cache dialable addresses + a stable listen port)"]
 async fn outage_after_sync_open() {
     outage_after_sync("outage_after_sync_open", NatProfile::Open, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M2: restarted peers redial stale cached addresses (ephemeral listen port, remote-endpoint cache), so the simultaneous redial never punches the cones — expected to pass after Phase 1 item 1 (cache dialable addresses + a stable listen port)"]
 async fn outage_after_sync_cone() {
     outage_after_sync(
         "outage_after_sync_cone",
@@ -314,7 +312,6 @@ async fn relay_replaced_pinned_impl() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "M2: with the pinned relay key dead, restarted peers only have stale cached addresses (ephemeral listen port) — expected to pass after Phase 1 item 1 (cache dialable addresses + a stable listen port)"]
 async fn relay_replaced_pinned() {
     relay_replaced_pinned_impl().await;
 }
