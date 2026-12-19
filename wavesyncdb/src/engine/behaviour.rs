@@ -55,6 +55,11 @@ mod derived {
         /// Peer exchange among group members (`/wavesync/pex/1.0.0`, see
         /// `engine::pex`). Additive: peers without it never negotiate it.
         pub pex: request_response::Behaviour<PexCodec>,
+        /// Opt-in member relay (`with_member_relay`): a circuit relay v2
+        /// server restricted to verified members of our groups. Empty by
+        /// default; installed right after the swarm is built, before any
+        /// connection exists. See `engine::member_relay`.
+        pub relay_server: Toggle<relay::Behaviour>,
     }
 }
 pub use derived::{WaveSyncBehaviour, WaveSyncBehaviourEvent};
@@ -192,6 +197,7 @@ impl WaveSyncBehaviour {
             auth_result: auth_result_behaviour,
             upnp: upnp_behaviour,
             autonat_server: Toggle::from(None),
+            relay_server: Toggle::from(None),
             pex: request_response::Behaviour::new(
                 [(PEX_PROTOCOL, request_response::ProtocolSupport::Full)],
                 request_response::Config::default().with_request_timeout(Duration::from_secs(10)),

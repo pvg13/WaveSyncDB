@@ -546,6 +546,124 @@ async fn pex_introduces_strangers() {
     pex_introduces_strangers_impl().await;
 }
 
+/// Scenario 7 (M2 item 7, member relays): alice behind a symmetric NAT and
+/// bob behind a cone NAT have no direct path (hole punching needs at least
+/// one endpoint-independent mapping); carol (no NAT, a home desktop) runs
+/// `with_member_relay(true)`. They sync through the relay first, and both
+/// reserve a circuit on carol after carol's PEX answer advertises the role.
+///
+/// * `relay killed`: alice and bob reconnect to each other through carol's
+///   circuit (carol admits the circuit only because both proved group
+///   membership) and keep syncing; DCUtR attempts the upgrade through carol.
+///
+/// Feature off is `outage_after_sync_symmetric` (same shape, carol without
+/// the role): there alice and bob only sync transitively through carol.
+async fn member_relay_bridges_nats_impl() {
+    let h = WaveSyncE2eHarness::new()
+        .with_passphrase("member-relay")
+        .without_mdns()
+        .add_peer_with_nat("alice", NatProfile::SymmetricNat)
+        .add_peer_with_nat("bob", NatProfile::PortRestrictedConeAutoNATOk)
+        .add_peer("carol")
+        .with_env_for("carol", "MEMBER_RELAY", "true")
+        .start()
+        .await
+        .expect("harness start");
+    let mut report = Report::new("member_relay_bridges_nats");
+
+    warm_up(&h, "alice", "bob").await;
+    deliver(&h, "carol", "alice", "seed-c", SETUP)
+        .await
+        .expect("setup: carol never synced");
+    let start = std::time::Instant::now();
+    let r: Result<Duration> = async {
+        loop {
+            let a = h.peer("alice").diagnostics().await?;
+            let b = h.peer("bob").diagnostics().await?;
+            if a.member_relay_reservations_held >= 1 && b.member_relay_reservations_held >= 1 {
+                return Ok(start.elapsed());
+            }
+            if start.elapsed() > WINDOW {
+                anyhow::bail!("alice/bob never reserved on carol");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    .await;
+    report.record(
+        "alice + bob reserve on member relay carol",
+        r,
+        format!(
+            "carol: reservations_accepted={}",
+            h.peer("carol")
+                .diagnostics()
+                .await
+                .map(|d| d.member_relay_reservations_accepted)
+                .unwrap_or(0)
+        ),
+    );
+
+    h.kill_relay().await.expect("kill relay");
+    let bob_id = h.peer("bob").local_peer_id().await.expect("bob's id");
+    let start = std::time::Instant::now();
+    let r: Result<Duration> = async {
+        loop {
+            let circuits = h
+                .peer("carol")
+                .diagnostics()
+                .await?
+                .member_relay_circuits_accepted;
+            let connected = h
+                .peer("alice")
+                .connected_peers()
+                .await?
+                .iter()
+                .any(|p| p.peer_id == bob_id);
+            if circuits >= 1 && connected {
+                return Ok(start.elapsed());
+            }
+            if start.elapsed() > WINDOW {
+                anyhow::bail!(
+                    "no circuit through carol (circuits={circuits}, connected={connected})"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    .await;
+    let note = match (
+        h.peer("alice").diagnostics().await,
+        h.peer("bob").diagnostics().await,
+    ) {
+        (Ok(a), Ok(b)) => format!(
+            "bob as seen by alice: {}; dcutr attempted/succeeded alice={}/{} bob={}/{}",
+            h.peer("alice")
+                .connected_peers()
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find(|p| p.peer_id == bob_id))
+                .map(|p| p.address)
+                .unwrap_or_default(),
+            a.dcutr_upgrades_attempted,
+            a.dcutr_upgrades_succeeded,
+            b.dcutr_upgrades_attempted,
+            b.dcutr_upgrades_succeeded
+        ),
+        _ => String::new(),
+    };
+    report.record("relay killed: alice↔bob via carol's circuit", r, note);
+    let r = deliver(&h, "alice", "bob", "mr-a", WINDOW).await;
+    report.record("relay killed: alice→bob", r, conn_note(&h, "alice").await);
+    let r = deliver(&h, "bob", "alice", "mr-b", WINDOW).await;
+    report.record("relay killed: bob→alice", r, conn_note(&h, "bob").await);
+    report.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_relay_bridges_nats() {
+    member_relay_bridges_nats_impl().await;
+}
+
 /// Prints every row the scenarios above appended (libtest runs tests in name
 /// order with `--test-threads=1`, so this one runs last) and clears the file.
 #[test]

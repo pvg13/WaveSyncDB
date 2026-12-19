@@ -52,6 +52,9 @@ impl DcutrRetryState {
 impl EngineRunner {
     pub(super) fn handle_relay_client(&mut self, event: relay::client::Event) {
         match event {
+            // A member relay (M2 item 7): its own bookkeeping only.
+            relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
+                if self.on_member_relay_reservation(relay_peer_id) => {}
             relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
                 if !is_primary_relay(self.config.relay_server.as_ref(), relay_peer_id)
                     && self.extra_relay_index(&relay_peer_id).is_some() =>
@@ -854,8 +857,9 @@ impl EngineRunner {
             addrs.retain(|a| {
                 super::uses_native_transport(a, tcp_enabled)
                     && (!crate::peer_addrs::is_circuit_addr(a)
-                        || crate::peer_addrs::circuit_relay_peer(a)
-                            .is_some_and(|r| connected_relays.contains(&r)))
+                        || crate::peer_addrs::circuit_relay_peer(a).is_some_and(|r| {
+                            connected_relays.contains(&r) || self.is_connected_member_relay(&r)
+                        }))
             });
             // Stable sort: direct before circuit, otherwise the stored
             // (ranked or relay-vouched) order is kept.

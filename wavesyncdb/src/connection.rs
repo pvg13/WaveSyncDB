@@ -2047,6 +2047,8 @@ pub struct WaveSyncDbBuilder {
     peer_hints: Vec<String>,
     /// AutoNAT v2 server role; see `with_autonat_server`.
     autonat_server: bool,
+    /// Member relay role; see `with_member_relay`.
+    member_relay: bool,
     change_channel_capacity: usize,
     tombstone_retention: Option<Option<std::time::Duration>>,
     ios_unspecified_quic_bind: bool,
@@ -2106,6 +2108,7 @@ impl WaveSyncDbBuilder {
             max_active_relays: None,
             peer_hints: Vec::new(),
             autonat_server: defaults.autonat_server,
+            member_relay: defaults.member_relay,
             change_channel_capacity: 1024,
             tombstone_retention: None,
             ios_unspecified_quic_bind: defaults.ios_unspecified_quic_bind,
@@ -2205,6 +2208,30 @@ impl WaveSyncDbBuilder {
     /// protection).
     pub fn with_autonat_server(mut self, enabled: bool) -> Self {
         self.autonat_server = enabled;
+        self
+    }
+
+    /// Run a member relay: a circuit relay server (libp2p circuit relay v2)
+    /// that relays only for peers that proved membership of one of this
+    /// node's passphrase-protected groups on their current connection. Off
+    /// by default and never turned on automatically.
+    ///
+    /// Members learn about the role through peer exchange and reserve a
+    /// circuit through this node, so two members with no direct path (a
+    /// symmetric-NAT phone and a cone-NAT laptop) keep syncing through it
+    /// when the relay is down, and DCUtR upgrades them to a direct
+    /// connection where the NATs allow. Limits are tight: 8 reservations
+    /// (2 per peer), 8 circuits (2 per peer), libp2p's per-circuit caps
+    /// (2 minutes, 128 KiB; the reconnect sweep re-establishes a circuit
+    /// that hits them), and libp2p's per-peer / per-IP request rate limits.
+    ///
+    /// Enable it on hosts with a reachable address (a home desktop with a
+    /// port forward, a NAS, a server): the node confirms its own global
+    /// and LAN listen addresses as external so reservations can name them.
+    /// Not for phones: serving circuits costs battery and data. Groups
+    /// without a passphrase get no relay service (no membership proof).
+    pub fn with_member_relay(mut self, enabled: bool) -> Self {
+        self.member_relay = enabled;
         self
     }
 
@@ -2861,6 +2888,7 @@ impl WaveSyncDbBuilder {
                 })
                 .collect(),
             autonat_server: self.autonat_server,
+            member_relay: self.member_relay,
         };
 
         // Diagnostics counters are owned jointly by the engine task (writer)

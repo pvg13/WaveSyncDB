@@ -85,6 +85,12 @@ pub(crate) struct PexState {
     followups: Vec<(tokio::time::Instant, PeerId, String)>,
     /// When the next full refresh is due (`None` until the first tick).
     next_refresh: Option<tokio::time::Instant>,
+    /// Direct (non-circuit) endpoint of our connection to each peer.
+    direct_endpoints: HashMap<PeerId, Multiaddr>,
+    /// Connected members that told us they run a member relay (item 7).
+    pub(crate) member_relays: HashSet<PeerId>,
+    /// Our circuit listeners through member relays (item 7).
+    pub(crate) member_relay_listeners: HashMap<PeerId, libp2p::core::transport::ListenerId>,
 }
 
 fn jittered_refresh() -> std::time::Duration {
@@ -92,6 +98,10 @@ fn jittered_refresh() -> std::time::Duration {
 }
 
 impl PexState {
+    pub(crate) fn direct_endpoint(&self, peer: &PeerId) -> Option<Multiaddr> {
+        self.direct_endpoints.get(peer).cloned()
+    }
+
     fn remember_addr(&mut self, peer: PeerId, addr: Multiaddr) {
         let v = self.known_addrs.entry(peer).or_default();
         if !v.contains(&addr) {
@@ -170,6 +180,12 @@ impl EngineRunner {
             self.pex.loopback_peers.insert(peer);
         }
         self.pex.remember_addr(peer, addr.clone());
+        if !crate::peer_addrs::is_circuit_addr(addr) {
+            self.pex.direct_endpoints.insert(peer, addr.clone());
+            // A member relay we only reached through a circuit so far can
+            // now carry our reservation.
+            self.member_relay_try_listen(peer);
+        }
     }
 
     /// Drop everything PEX knows about `peer` (full disconnect).
@@ -180,6 +196,8 @@ impl EngineRunner {
             set.remove(peer);
         }
         self.pex.last_served.retain(|(p, _), _| p != peer);
+        self.pex.direct_endpoints.remove(peer);
+        self.member_relay_forget(peer);
     }
 
     /// `peer` passed the checks of group `topic` on its current connection.
@@ -187,6 +205,13 @@ impl EngineRunner {
     pub(super) fn pex_note_member(&mut self, topic: &str, peer: PeerId) {
         if peer == self.local_peer_id || self.infrastructure_peers.contains(&peer) {
             return;
+        }
+        if self
+            .groups
+            .get(topic)
+            .is_some_and(|g| g.group_key.is_some())
+        {
+            self.member_relay_allow(peer);
         }
         let newly = self
             .pex
@@ -397,7 +422,7 @@ impl EngineRunner {
             topic: topic.clone(),
             requester: req.requester,
             peers,
-            member_relay: false,
+            member_relay: self.member_relay_serving(),
             hmac: None,
         };
         if let Some(gk) = &g.group_key {
@@ -455,6 +480,10 @@ impl EngineRunner {
             }
         }
 
+        if resp.member_relay {
+            self.member_relay_candidate(peer);
+        }
+
         let allow_loopback = self.pex.loopback_peers.contains(&peer);
         let tcp_enabled = self.config.tcp_enabled;
         let mut learned: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
@@ -508,24 +537,39 @@ impl EngineRunner {
             }
         });
 
-        // Dial the members we are not connected to. Only peers with
-        // something new: a known, unreachable member is left to the
-        // reconnect sweep's backoff instead of being re-dialed every tick.
-        let to_dial: Vec<(PeerId, Vec<Multiaddr>)> = learned
-            .into_iter()
-            .filter(|(pid, addrs)| {
-                !self.swarm.is_connected(pid)
-                    && !self
-                        .wanted_peers
-                        .get(pid)
-                        .is_some_and(|w| addrs.iter().all(|a| w.contains(a)))
-            })
-            .collect();
+        // Members we are connected to: keep their addresses for the
+        // reconnect sweep (e.g. a circuit through a member relay, needed
+        // once today's path goes away). Bounded like the hint path.
+        // Members we are not connected to are dialed, but only with
+        // something new: a known, unreachable member is left to the sweep's
+        // backoff instead of being re-dialed every refresh.
+        let mut to_dial: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
+        for (pid, addrs) in learned {
+            if self.swarm.is_connected(&pid) {
+                let w = self.wanted_peers.entry(pid).or_default();
+                for a in addrs {
+                    if !w.contains(&a) {
+                        w.push(a);
+                    }
+                }
+                if w.len() > 24 {
+                    let excess = w.len() - 24;
+                    w.drain(..excess);
+                }
+            } else if !self
+                .wanted_peers
+                .get(&pid)
+                .is_some_and(|w| addrs.iter().all(|a| w.contains(a)))
+            {
+                to_dial.push((pid, addrs));
+            }
+        }
         if !to_dial.is_empty() {
             tracing::info!(
                 "PEX: {peer} introduced {} member(s) we are not connected to",
                 to_dial.len()
             );
+            self.dial_member_circuits(&to_dial);
             self.dial_peer_hints(to_dial);
         }
     }

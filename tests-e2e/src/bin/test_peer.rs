@@ -148,6 +148,9 @@ async fn main() -> Result<()> {
     if matches!(std::env::var("AUTONAT_SERVER").as_deref(), Ok("true")) {
         builder = builder.with_autonat_server(true);
     }
+    if matches!(std::env::var("MEMBER_RELAY").as_deref(), Ok("true")) {
+        builder = builder.with_member_relay(true);
+    }
 
     let db = builder.build().await.context("build WaveSyncDb")?;
     db.schema()

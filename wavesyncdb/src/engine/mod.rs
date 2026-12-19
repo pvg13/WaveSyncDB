@@ -16,6 +16,7 @@ pub(crate) mod behaviour;
 pub(crate) mod command_handler;
 pub(crate) mod identity_handler;
 pub(crate) mod mailbox_manager;
+pub(crate) mod member_relay;
 pub(crate) mod multi_relay;
 pub(crate) mod peer_manager;
 pub(crate) mod pex;
@@ -337,6 +338,9 @@ pub struct EngineConfig {
     /// Run an AutoNAT v2 *server* so other peers can test their
     /// reachability against this one without a relay. Off by default.
     pub autonat_server: bool,
+    /// Run a member relay: a circuit relay server for verified members of
+    /// our groups only. Off by default. See `engine::member_relay`.
+    pub member_relay: bool,
 }
 
 /// Default for [`EngineConfig::remote_apply_queue_capacity`].
@@ -372,6 +376,7 @@ impl Default for EngineConfig {
             max_active_relays: 1,
             hinted_peers: Vec::new(),
             autonat_server: false,
+            member_relay: false,
         }
     }
 }
@@ -1050,6 +1055,17 @@ async fn run_engine(
         );
         tracing::info!("AutoNAT v2 server enabled: answering reachability probes from peers");
     }
+    // Opt-in member relay, installed the same way (before any connection).
+    let member_allowlist = member_relay::MemberAllowlist::default();
+    if config.member_relay {
+        let local = keypair.public().to_peer_id();
+        swarm.behaviour_mut().relay_server =
+            libp2p::swarm::behaviour::toggle::Toggle::from(Some(relay::Behaviour::new(
+                local,
+                member_relay::member_relay_config(member_allowlist.clone(), diagnostics.clone()),
+            )));
+        tracing::info!("Member relay enabled: relaying circuits for verified group members only");
+    }
 
     let local_peer_id = keypair.public().to_peer_id();
     tracing::info!("Local libp2p PeerId (persistent): {local_peer_id}");
@@ -1198,6 +1214,7 @@ async fn run_engine(
         learned_listen_addrs: HashMap::new(),
         member_peers: std::collections::HashSet::new(),
         pex: pex::PexState::default(),
+        member_allowlist,
         saved_listen_ports: HashMap::new(),
         listen_port_fallbacks: std::collections::HashSet::new(),
         last_presence_announce: None,
@@ -1555,6 +1572,9 @@ struct EngineRunner {
     pub(crate) member_peers: std::collections::HashSet<libp2p::PeerId>,
     /// Peer-exchange state (M2 item 6); see `pex`.
     pub(crate) pex: pex::PexState,
+    /// Peers admitted to our member relay (M2 item 7); shared with the
+    /// relay behaviour's limiters. Empty and unused when the role is off.
+    pub(crate) member_allowlist: member_relay::MemberAllowlist,
     /// Listener port last saved per family (`quic4`, `quic6`, `tcp4`,
     /// `tcp6`), so the engine persists a port only when it changes. See
     /// `EngineConfig::stable_listen_port`.
@@ -3729,6 +3749,7 @@ impl EngineRunner {
                         self.rendezvous_register(rv_peer_id);
                     }
                 } else {
+                    self.member_relay_on_listen_addr(&address);
                     self.persist_listen_port(&address);
                     // Keep `NetworkStatus::listen_addrs` (and so the
                     // connection hints) current.
@@ -4071,6 +4092,10 @@ impl EngineRunner {
                 reason,
                 ..
             } => {
+                // A member relay's circuit listener: its own handling only.
+                if self.on_member_relay_listener_closed(listener_id) {
+                    return;
+                }
                 // A secondary relay's circuit listener: its own handling only;
                 // the primary's reservation is unaffected.
                 if self.on_extra_relay_listener_closed(listener_id) {

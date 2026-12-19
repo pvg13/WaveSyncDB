@@ -223,6 +223,17 @@ pub(crate) struct Counters {
     /// Addresses learned from other members over peer exchange (after
     /// validation).
     pub pex_addrs_learned: AtomicU64,
+    /// Member relay (server side): reservations admitted for verified
+    /// members.
+    pub member_relay_reservations_accepted: AtomicU64,
+    /// Member relay (server side): circuits admitted for verified members.
+    pub member_relay_circuits_accepted: AtomicU64,
+    /// Member relay (server side): reservation or circuit requests refused
+    /// because the peer is not a verified group member.
+    pub member_relay_requests_denied: AtomicU64,
+    /// Member relay (client side): circuit reservations a member relay
+    /// accepted for us.
+    pub member_relay_reservations_held: AtomicU64,
 
     /// Per-bucket counts for catch-up (version-vector) round-trip latency.
     /// Each observation increments exactly ONE bucket — the smallest threshold
@@ -300,6 +311,16 @@ impl Counters {
             autonat_probes_served: self.autonat_probes_served.load(Ordering::Relaxed),
             pex_requests_served: self.pex_requests_served.load(Ordering::Relaxed),
             pex_addrs_learned: self.pex_addrs_learned.load(Ordering::Relaxed),
+            member_relay_reservations_accepted: self
+                .member_relay_reservations_accepted
+                .load(Ordering::Relaxed),
+            member_relay_circuits_accepted: self
+                .member_relay_circuits_accepted
+                .load(Ordering::Relaxed),
+            member_relay_requests_denied: self.member_relay_requests_denied.load(Ordering::Relaxed),
+            member_relay_reservations_held: self
+                .member_relay_reservations_held
+                .load(Ordering::Relaxed),
             sync_rtt_histogram: self.sync_rtt_histogram(),
         }
     }
@@ -376,6 +397,18 @@ pub struct Snapshot {
     /// See [`Counters::pex_addrs_learned`].
     #[serde(default)]
     pub pex_addrs_learned: u64,
+    /// See [`Counters::member_relay_reservations_accepted`].
+    #[serde(default)]
+    pub member_relay_reservations_accepted: u64,
+    /// See [`Counters::member_relay_circuits_accepted`].
+    #[serde(default)]
+    pub member_relay_circuits_accepted: u64,
+    /// See [`Counters::member_relay_requests_denied`].
+    #[serde(default)]
+    pub member_relay_requests_denied: u64,
+    /// See [`Counters::member_relay_reservations_held`].
+    #[serde(default)]
+    pub member_relay_reservations_held: u64,
     /// Catch-up round-trip-time histogram as `(le_ms, count)` pairs,
     /// `u64::MAX` marking the `+Inf` overflow bucket. Each count is the number
     /// of observations in that bucket. To get Prometheus-style cumulative 'le'

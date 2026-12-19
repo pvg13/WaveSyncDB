@@ -206,3 +206,71 @@ async fn pex_never_leaks_members_across_groups() {
     );
     assert!(!connected_to(&a, &c_id) && !connected_to(&c, &a_id));
 }
+
+// ---------------------------------------------------------------------------
+// Member relays (M2 Phase 2 item 7)
+// ---------------------------------------------------------------------------
+
+/// A member that runs `with_member_relay(true)` advertises the role over PEX;
+/// the other members reserve a circuit through it, and it admits them.
+#[tokio::test]
+async fn member_relay_admits_group_members() {
+    common::init_test_tracing();
+    let topic = format!("m2-mrelay-{}", Uuid::new_v4());
+    let m = finish(isolated(&mem_db("mrelay_m"), &topic, "pw").with_member_relay(true)).await;
+    let m_hints = hints_of(&m).await;
+    let b = finish(isolated(&mem_db("mrelay_b"), &topic, "pw").with_peer_hints(&m_hints)).await;
+    assert_eventually(
+        "B holds a circuit reservation on the member relay",
+        TIMEOUT,
+        || async { b.diagnostics().member_relay_reservations_held >= 1 },
+    )
+    .await;
+    assert!(m.diagnostics().member_relay_reservations_accepted >= 1);
+    assert_eq!(m.diagnostics().member_relay_requests_denied, 0);
+}
+
+/// The relay role is gated on group membership: a peer with the wrong
+/// passphrase that uses the member as its relay is refused.
+#[tokio::test]
+async fn member_relay_refuses_non_members() {
+    common::init_test_tracing();
+    let topic = format!("m2-mrelay-deny-{}", Uuid::new_v4());
+    let m =
+        finish(isolated(&mem_db("mrelay_deny_m"), &topic, "right").with_member_relay(true)).await;
+    let h = hints_of(&m).await;
+    let m_addr = format!(
+        "{}/p2p/{}",
+        h.addrs[0].trim_end_matches(&format!("/p2p/{}", h.peer_id)),
+        h.peer_id
+    );
+    let w = finish(isolated(&mem_db("mrelay_deny_w"), &topic, "wrong").with_relay_server(&m_addr))
+        .await;
+    assert_eventually(
+        "the member relay refuses W's reservation",
+        TIMEOUT,
+        || async { m.diagnostics().member_relay_requests_denied >= 1 },
+    )
+    .await;
+    assert_eq!(m.diagnostics().member_relay_reservations_accepted, 0);
+    assert_eq!(w.diagnostics().member_relay_reservations_held, 0);
+    assert!(!matches!(
+        w.network_status().relay_status,
+        wavesyncdb::RelayStatus::Listening
+    ));
+}
+
+/// Off by default: no member advertises the role, nobody reserves.
+#[tokio::test]
+async fn member_relay_off_by_default() {
+    common::init_test_tracing();
+    let topic = format!("m2-mrelay-off-{}", Uuid::new_v4());
+    let m = finish(isolated(&mem_db("mrelay_off_m"), &topic, "pw")).await;
+    let m_hints = hints_of(&m).await;
+    let b = finish(isolated(&mem_db("mrelay_off_b"), &topic, "pw").with_peer_hints(&m_hints)).await;
+    insert(&m, "x").await;
+    assert_eventually("peers synced", TIMEOUT, || has(&b, "x")).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(b.diagnostics().member_relay_reservations_held, 0);
+    assert_eq!(m.diagnostics().member_relay_reservations_accepted, 0);
+}

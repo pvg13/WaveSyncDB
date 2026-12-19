@@ -1945,5 +1945,13 @@ pub struct DiagnosticsSnapshot {
     #[serde(default)]
     pub pex_addrs_learned: u64,
     #[serde(default)]
+    pub member_relay_reservations_accepted: u64,
+    #[serde(default)]
+    pub member_relay_circuits_accepted: u64,
+    #[serde(default)]
+    pub member_relay_requests_denied: u64,
+    #[serde(default)]
+    pub member_relay_reservations_held: u64,
+    #[serde(default)]
     pub sync_rtt_histogram: Vec<(u64, u64)>,
 }

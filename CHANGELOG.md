@@ -4,6 +4,25 @@
 
 ### Added
 
+- **Member relays: `with_member_relay(true)` (M2 Phase 2 item 7).** Off by
+  default and never switched on automatically. The node runs a libp2p
+  circuit relay v2 server for verified members of its own
+  passphrase-protected groups only: the relay's reservation and
+  circuit-source limiters admit only peers that passed a group MAC check on
+  their current connection; everyone else is refused. Limits: 8
+  reservations (2 per peer), 8 circuits (2 per peer), libp2p's per-circuit
+  caps (2 min, 128 KiB) and request rate limits. The role is advertised in
+  PEX answers; members holding a direct connection to a member relay
+  reserve a circuit through it (one slot), advertise it via identify / PEX,
+  and dial each other through it when no direct path exists, so two
+  members with no direct path (symmetric NAT + cone NAT) keep syncing
+  through a home desktop when the relay is down. DCUtR attempts the upgrade
+  through the member as through the relay. A member relay confirms its own
+  global / LAN listen addresses as external (reservations must name an
+  address). New diagnostics: `member_relay_reservations_accepted`,
+  `member_relay_circuits_accepted`, `member_relay_requests_denied`,
+  `member_relay_reservations_held`. With the role off nowhere, nothing
+  changes.
 - **Peer exchange `/wavesync/pex/1.0.0` (M2 Phase 2 item 6).** A group
   member asks the members it is connected to for the addresses of the
   other members THEY are connected to: once when a peer first passes the
